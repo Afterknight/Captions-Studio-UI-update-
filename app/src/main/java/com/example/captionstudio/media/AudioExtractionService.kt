@@ -636,17 +636,19 @@ object AudioExtractionService {
         } else {
           (seg.endMs + breathPadMs).coerceAtMost(totalDurationMs)
         }
-      if (keepEnd - keepStart >= 120L) {
-        rawKeeps.add(KeepSegment(keepStart, keepEnd))
+      val clampedEnd = min(keepEnd, totalDurationMs - 30L)
+      val clampedStart = keepStart.coerceAtMost(clampedEnd - 220L).coerceAtLeast(0L)
+      if (clampedEnd - clampedStart >= 220L) {
+        rawKeeps.add(KeepSegment(clampedStart, clampedEnd))
       }
     }
 
     if (rawKeeps.isEmpty()) return emptyList()
-    // Coalesce any touching/overlapping padded segments
+    // Coalesce adjacent KeepSegments separated by less than 180ms
     val coalesced = mutableListOf<KeepSegment>()
     for (seg in rawKeeps) {
       val prev = coalesced.lastOrNull()
-      if (prev != null && seg.sourceStartMs <= prev.sourceEndMs + 40L) {
+      if (prev != null && seg.sourceStartMs - prev.sourceEndMs < 180L) {
         coalesced[coalesced.lastIndex] =
           KeepSegment(prev.sourceStartMs, max(prev.sourceEndMs, seg.sourceEndMs))
       } else {

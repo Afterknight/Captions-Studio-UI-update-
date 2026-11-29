@@ -698,14 +698,28 @@ object SubjectMaskProcessor {
               0
             }
           val mime = trackFormat.getString(MediaFormat.KEY_MIME)!!
-          // Request flexible YUV420 output for zero-copy Image plane access on API 21+
-          runCatching {
-            trackFormat.setInteger(
-              MediaFormat.KEY_COLOR_FORMAT,
-              MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
-            )
-          }
-          localCodec = MediaCodec.createDecoderByType(mime)
+          val isLowRam = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val low = am?.isLowRamDevice == true
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            low || mi.totalMem < 2_500_000_000L
+          }.getOrDefault(false)
+
+          localCodec = runCatching {
+            if (isLowRam) {
+              val codecList = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+              val swInfo = codecList.codecInfos.firstOrNull { info ->
+                !info.isEncoder && info.supportedTypes.contains(mime) &&
+                  (info.name.contains("sw", ignoreCase = true) ||
+                   info.name.contains("google", ignoreCase = true) ||
+                   info.name.contains("c2.android", ignoreCase = true))
+              }
+              swInfo?.let { MediaCodec.createByCodecName(it.name) }
+            } else {
+              null
+            }
+          }.getOrNull() ?: MediaCodec.createDecoderByType(mime)
           localCodec.configure(trackFormat, null, null, 0)
           localCodec.start()
           extractor = localExtractor

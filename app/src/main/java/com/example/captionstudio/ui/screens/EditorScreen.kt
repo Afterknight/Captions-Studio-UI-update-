@@ -368,6 +368,7 @@ fun EditorScreen(
             onPinchScaleComposition = onPinchScaleComposition,
             modifier = Modifier.fillMaxHeight(),
             keepSegments = keepSegments,
+            exportState = exportState,
           )
 
           // Top-left discreet glass utility pills with strict 48dp x 48dp touch areas: Undo | Redo | Mute
@@ -1014,6 +1015,7 @@ fun EditorScreen(
             onPinchScaleComposition = onPinchScaleComposition,
             modifier = Modifier.fillMaxHeight(),
             keepSegments = keepSegments,
+            exportState = exportState,
           )
         }
         Row(

@@ -98,6 +98,7 @@ import com.example.captionstudio.domain.model.SafeZonePlatform
 import com.example.captionstudio.domain.model.VideoAnalysisReport
 import com.example.captionstudio.engine.KineticCompositionRenderer
 import com.example.captionstudio.media.AudioExtractionService
+import com.example.captionstudio.media.ExportUiState
 import com.example.captionstudio.media.SubjectMaskProcessor
 import com.example.captionstudio.presets.PresetCatalog
 import com.example.ui.theme.CaptionRed
@@ -204,7 +205,9 @@ fun KineticPreviewStage(
   onPinchScaleComposition: (compId: String, scaleMultiplier: Float, recordHistory: Boolean) -> Unit = { _, _, _ -> },
   modifier: Modifier = Modifier,
   keepSegments: List<KeepSegment> = emptyList(),
+  exportState: ExportUiState = ExportUiState.Idle,
 ) {
+  val isExporting = exportState is ExportUiState.Exporting
   val context = LocalContext.current
   val haptic = LocalHapticFeedback.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -263,8 +266,8 @@ fun KineticPreviewStage(
     remember(keepSegments) { keepSegments.filter { it.sourceEndMs > it.sourceStartMs + 40L } }
   val latestKeepSegments by rememberUpdatedState(validKeepSegments)
   val exoPlayer =
-    remember(videoUriString) {
-      if (hasVideo) {
+    remember(videoUriString, isExporting) {
+      if (hasVideo && !isExporting) {
         ExoPlayer.Builder(context).build().apply {
           videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
           repeatMode = if (repeatLoop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF

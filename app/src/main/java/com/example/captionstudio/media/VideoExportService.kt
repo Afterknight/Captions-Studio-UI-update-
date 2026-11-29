@@ -141,6 +141,21 @@ class VideoExportService(private val context: Context) {
         }
         var startedSuccessfully = false
         try {
+          val isLowRam = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val low = am?.isLowRamDevice == true
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            low || mi.totalMem < 2_500_000_000L
+          }.getOrDefault(false)
+
+          val effectiveResolution =
+            if (isLowRam && (exportPrefs.resolution == ExportResolution.RES_1080P || exportPrefs.resolution == ExportResolution.RES_SOURCE)) {
+              ExportResolution.RES_720P
+            } else {
+              exportPrefs.resolution
+            }
+
           val canvasOverlay =
             object : CanvasOverlay(/* useInputFrameSize = */ true) {
               private var width = 1080
@@ -153,33 +168,37 @@ class VideoExportService(private val context: Context) {
               }
 
               override fun onDraw(canvas: Canvas, presentationTimeUs: Long) {
-                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                val positionMs = presentationTimeUs / 1000L
-                val sourcePosMs =
-                  AudioExtractionService.mapEditedToSourceTimeMs(positionMs, validKeepSegments)
-                val activeComp = compositions.firstOrNull { positionMs in it.startMs..it.endMs }
-                val subjectMask =
-                  if (activeComp?.hasBehindSubjectElements() == true) {
-                    maskProvider?.getMaskAtTimeUs(presentationTimeUs)
-                  } else {
-                    null
+                try {
+                  canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                  val positionMs = presentationTimeUs / 1000L
+                  val sourcePosMs =
+                    AudioExtractionService.mapEditedToSourceTimeMs(positionMs, validKeepSegments)
+                  val activeComp = compositions.firstOrNull { positionMs in it.startMs..it.endMs }
+                  val subjectMask =
+                    if (activeComp?.hasBehindSubjectElements() == true) {
+                      maskProvider?.getMaskAtTimeUs(presentationTimeUs)
+                    } else {
+                      null
+                    }
+                  renderer.drawWithSubjectMask(
+                    canvas = canvas,
+                    canvasWidth = width,
+                    canvasHeight = height,
+                    compositions = compositions,
+                    positionMs = positionMs,
+                    subjectMaskBitmap = subjectMask,
+                    wrapInOffscreenLayer = false,
+                    shadowMultiplier = preset.shadowRadiusFactor,
+                    drawSelectionGuide = false,
+                    faceAnchorSamples = faceAnchorSamples,
+                    audioEnergyEnvelope10ms = resolvedEnvelope,
+                    sourceTimeMs = sourcePosMs,
+                  )
+                  if (exportPrefs.showWatermark) {
+                    renderer.drawWatermark(canvas, width, height)
                   }
-                renderer.drawWithSubjectMask(
-                  canvas = canvas,
-                  canvasWidth = width,
-                  canvasHeight = height,
-                  compositions = compositions,
-                  positionMs = positionMs,
-                  subjectMaskBitmap = subjectMask,
-                  wrapInOffscreenLayer = false,
-                  shadowMultiplier = preset.shadowRadiusFactor,
-                  drawSelectionGuide = false,
-                  faceAnchorSamples = faceAnchorSamples,
-                  audioEnergyEnvelope10ms = resolvedEnvelope,
-                  sourceTimeMs = sourcePosMs,
-                )
-                if (exportPrefs.showWatermark) {
-                  renderer.drawWatermark(canvas, width, height)
+                } catch (t: Throwable) {
+                  runCatching { canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR) }
                 }
               }
 
@@ -205,14 +224,14 @@ class VideoExportService(private val context: Context) {
           videoEffects.add(
             Presentation.createForAspectRatio(targetAspect, Presentation.LAYOUT_SCALE_TO_FIT)
           )
-          if (exportPrefs.resolution != ExportResolution.RES_SOURCE) {
+          if (effectiveResolution != ExportResolution.RES_SOURCE) {
             val heightTarget =
               if (exportPrefs.aspectRatio.ratioWidth > exportPrefs.aspectRatio.ratioHeight) {
-                exportPrefs.resolution.shortEdgePx
+                effectiveResolution.shortEdgePx
               } else if (exportPrefs.aspectRatio.ratioWidth == exportPrefs.aspectRatio.ratioHeight) {
-                exportPrefs.resolution.shortEdgePx
+                effectiveResolution.shortEdgePx
               } else {
-                (exportPrefs.resolution.shortEdgePx * 16) / 9
+                (effectiveResolution.shortEdgePx * 16) / 9
               }
             videoEffects.add(Presentation.createForHeight(heightTarget))
           }
@@ -222,38 +241,28 @@ class VideoExportService(private val context: Context) {
           videoEffects.add(OverlayEffect(listOf(canvasOverlay)))
 
           val compositionEffects = Effects(emptyList(), videoEffects)
-          val media3Composition =
+          val mediaItems =
             if (validKeepSegments.isNotEmpty()) {
-              val clippedItems =
-                validKeepSegments.map { seg ->
-                  val clippedMedia =
-                    MediaItem.Builder()
-                      .setUri(videoUri)
-                      .setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                          .setStartPositionMs(seg.sourceStartMs.coerceAtLeast(0L))
-                          .setEndPositionMs(seg.sourceEndMs)
-                          .build()
-                      )
-                      .build()
-                  EditedMediaItem.Builder(clippedMedia).build()
-                }
-              val sequence = EditedMediaItemSequence.Builder(clippedItems).build()
-              Composition.Builder(listOf(sequence))
-                .setEffects(compositionEffects)
-                .build()
+              validKeepSegments.map { seg ->
+                val clippedMedia =
+                  MediaItem.Builder()
+                    .setUri(videoUri)
+                    .setClippingConfiguration(
+                      MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(seg.sourceStartMs.coerceAtLeast(0L))
+                        .setEndPositionMs(seg.sourceEndMs)
+                        .build()
+                    )
+                    .build()
+                EditedMediaItem.Builder(clippedMedia).build()
+              }
             } else {
-              null
+              listOf(EditedMediaItem.Builder(MediaItem.fromUri(videoUri)).build())
             }
-
-          val singleEditedItem =
-            if (media3Composition == null) {
-              EditedMediaItem.Builder(MediaItem.fromUri(videoUri))
-                .setEffects(compositionEffects)
-                .build()
-            } else {
-              null
-            }
+          val sequence = EditedMediaItemSequence.Builder(mediaItems).build()
+          val media3Composition = Composition.Builder(listOf(sequence))
+            .setEffects(compositionEffects)
+            .build()
 
           val encoderSettings =
             VideoEncoderSettings.Builder()
@@ -290,21 +299,16 @@ class VideoExportService(private val context: Context) {
                       releaseActiveMaskProvider()
                       runCatching { tempOutFile.delete() }
                     }
-                    _state.value =
-                      ExportUiState.Failed(
-                        exception.localizedMessage ?: "Hardware MP4 export failed."
-                      )
+                    val causeMsg = exception.cause?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "Unknown cause"
+                    val detailed = "Video frame processing error [${exception.errorCodeName}]: $causeMsg"
+                    _state.value = ExportUiState.Failed(detailed)
                   }
                 }
               )
               .build()
 
           activeTransformer = transformer
-          if (media3Composition != null) {
-            transformer.start(media3Composition, tempOutFile.absolutePath)
-          } else {
-            transformer.start(singleEditedItem!!, tempOutFile.absolutePath)
-          }
+          transformer.start(media3Composition, tempOutFile.absolutePath)
           startedSuccessfully = true
           startProgressPolling(transformer, needsSubjectMask)
         } catch (e: Exception) {
