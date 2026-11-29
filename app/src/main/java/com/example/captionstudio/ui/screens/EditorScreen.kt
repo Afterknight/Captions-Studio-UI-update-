@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,9 +12,12 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -96,6 +100,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -103,6 +108,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import com.example.R
 import com.example.captionstudio.data.preferences.AsrEnginePreference
 import com.example.captionstudio.domain.model.AnimationEasingType
 import com.example.captionstudio.domain.model.ApplyScope
@@ -126,11 +132,17 @@ import com.example.captionstudio.media.SpeechRecognitionState
 import com.example.captionstudio.media.VoskTextSegment
 import com.example.captionstudio.typography.CuratedFontPairing
 import com.example.captionstudio.ui.BackgroundTaskHudState
-import com.example.captionstudio.ui.components.CreatorModeQuickPanel
+import com.example.captionstudio.ui.components.ContextualQuickLookMacrosBar
+import com.example.captionstudio.ui.components.CreatorCaptionStylesStrip
+import com.example.captionstudio.ui.components.CreatorHookPacingSheet
+import com.example.captionstudio.ui.components.CreatorSubTool
+import com.example.captionstudio.ui.components.EditorBottomModeToolbar
+import com.example.captionstudio.ui.components.FullScreenStyleGalleryOverlay
 import com.example.captionstudio.ui.components.KineticPreviewStage
 import com.example.captionstudio.ui.components.StudioCircleIconButton
 import com.example.captionstudio.ui.components.StudioProTopBarPill
 import com.example.captionstudio.ui.components.StudioTaskProgressPill
+import com.example.captionstudio.ui.components.VisualCaptionTimeline
 import com.example.captionstudio.ui.components.studioPressScale
 import com.example.ui.theme.StudioBorder
 import com.example.ui.theme.StudioCard
@@ -229,6 +241,9 @@ fun EditorScreen(
   onBeatSync: () -> Unit = {},
   onTrimSilences: () -> Unit = {},
   onRestoreOriginalCut: () -> Unit = {},
+  isVideoMissing: Boolean = false,
+  onRelinkVideo: (Uri) -> Unit = onAttachVideo,
+  onVideoSourceError: () -> Unit = {},
   onOpenExport: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -242,6 +257,24 @@ fun EditorScreen(
   var applyScope by remember { mutableStateOf(ApplyScope.SINGLE_ELEMENT) }
   var showAddElementDialog by remember { mutableStateOf(false) }
   var editingWordIndex by remember { mutableStateOf<Int?>(null) }
+  var dismissedRelinkForProjectId by remember { mutableStateOf<String?>(null) }
+
+  // CapCut-style bottom navigation & contextual timeline selection states
+  var showCreatorSubToolbar by remember { mutableStateOf(false) }
+  var activeCreatorSubTool by remember { mutableStateOf(CreatorSubTool.NONE) }
+  var isStyleGalleryExpanded by remember { mutableStateOf(false) }
+  var activeHookPacingTemplate by remember(project?.id) { mutableStateOf<HookPacingTemplate?>(null) }
+  // Hidden by default: Quick-Look Macros & inline word pills reveal ONLY when a caption block is explicitly tapped
+  var timelineSelectedCompId by remember(project?.id) { mutableStateOf<String?>(null) }
+
+  // Graceful hardware Back handling for full-screen gallery & Creator Mode sub-toolbar
+  BackHandler(enabled = isStyleGalleryExpanded || activeCreatorSubTool != CreatorSubTool.NONE || showCreatorSubToolbar) {
+    when {
+      isStyleGalleryExpanded -> isStyleGalleryExpanded = false
+      activeCreatorSubTool != CreatorSubTool.NONE -> activeCreatorSubTool = CreatorSubTool.NONE
+      showCreatorSubToolbar -> showCreatorSubToolbar = false
+    }
+  }
 
   LaunchedEffect(statusBanner) {
     if (!statusBanner.isNullOrBlank()) {
@@ -260,6 +293,32 @@ fun EditorScreen(
           )
         }
         onAttachVideo(uri)
+      }
+    }
+
+  val relinkVideoLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+      if (uri != null) {
+        runCatching {
+          context.contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+          )
+        }
+        onRelinkVideo(uri)
+      }
+    }
+
+  val relinkDocumentLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        runCatching {
+          context.contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+          )
+        }
+        onRelinkVideo(uri)
       }
     }
 
@@ -286,8 +345,15 @@ fun EditorScreen(
     return
   }
 
+  // Keep timelineSelectedCompId valid if compositions change (e.g. delete/split/regenerate)
+  val timelineSelectedComp =
+    timelineSelectedCompId?.let { selId ->
+      project.compositions.firstOrNull { it.id == selId }
+    }
+
   val activeComp =
-    project.compositions.firstOrNull { playheadMs in it.startMs..it.endMs }
+    timelineSelectedComp
+      ?: project.compositions.firstOrNull { playheadMs in it.startMs..it.endMs }
       ?: project.compositions.firstOrNull { it.id == selectedCompositionId }
       ?: project.compositions.firstOrNull()
 
@@ -311,651 +377,703 @@ fun EditorScreen(
     }
   val effectiveWaveformBins = audioWaveformBins.ifEmpty { autoTranscribeState.waveformBins }
   val totalDuration = max(editedVideoDurationMs, project.compositions.maxOfOrNull { it.endMs } ?: 8000L)
+  val isProInspectorActive = !isCreatorMode && !showCreatorSubToolbar
 
-  Scaffold(
-    containerColor = StudioObsidian,
-    snackbarHost = {
-      SnackbarHost(snackbarHostState) { data ->
-        Snackbar(
-          snackbarData = data,
-          containerColor = StudioElevated,
-          contentColor = StudioTextPrimary,
-          shape = RoundedCornerShape(16.dp),
-        )
-      }
-    },
-    topBar = {
-      EditorMinimalTopBar(
-        isProUnlocked = isProUnlocked,
-        onOpenProSheet = onOpenProSheet,
-        onBack = onBack,
-        onOpenExport = onOpenExport,
-      )
-    },
-  ) { innerPadding ->
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-      val isWide = maxWidth >= 820.dp
-
-      val stageCard: @Composable (Modifier) -> Unit = { mod ->
-        Box(
-          modifier =
-            mod
-              .clip(RoundedCornerShape(24.dp))
-              .background(Color(0xFF0C0C10))
-              .border(1.dp, StudioHairline, RoundedCornerShape(24.dp)),
-          contentAlignment = Alignment.Center,
-        ) {
-          KineticPreviewStage(
-            videoUriString = if (showFullscreenPreview) "" else project.videoUriString,
-            durationMs = totalDuration,
-            aspectRatio = project.exportPreferences.aspectRatio,
-            presetId = project.presetId,
-            compositions = project.compositions,
-            analysisReport = project.analysisReport,
-            selectedCompositionId = activeComp?.id,
-            playheadMs = playheadMs,
-            isPlaying = isPlaying && !showFullscreenPreview,
-            isMuted = isMuted,
-            playbackSpeed = playbackSpeed,
-            previewQuality = previewQualityMode,
-            showSafeGuides = showSafeGuides,
-            safeZonePlatform = safeZonePlatform,
-            onPlayheadUpdate = onPlayheadUpdate,
-            onPlayingChanged = { isPlaying = it },
-            onDragCompositionAnchor = { id, ax, ay ->
-              onUpdatePosition(id, ax, ay, SafeRegion.CUSTOM, false)
-            },
-            onPinchScaleComposition = onPinchScaleComposition,
-            modifier = Modifier.fillMaxHeight(),
-            keepSegments = keepSegments,
-            exportState = exportState,
+  Box(modifier = Modifier.fillMaxSize().background(StudioObsidian)) {
+    Scaffold(
+      containerColor = StudioObsidian,
+      snackbarHost = {
+        SnackbarHost(snackbarHostState) { data ->
+          Snackbar(
+            snackbarData = data,
+            containerColor = StudioElevated,
+            contentColor = StudioTextPrimary,
+            shape = RoundedCornerShape(16.dp),
           )
+        }
+      },
+      topBar = {
+        EditorMinimalTopBar(
+          isProUnlocked = isProUnlocked,
+          onOpenProSheet = onOpenProSheet,
+          onBack = onBack,
+          onOpenExport = onOpenExport,
+        )
+      },
+      bottomBar = {
+        EditorBottomModeToolbar(
+          showCreatorSubToolbar = showCreatorSubToolbar,
+          isProInspectorActive = isProInspectorActive,
+          activeCreatorSubTool = activeCreatorSubTool,
+          onEnterCreatorMode = {
+            onSetCreatorMode(true)
+            showCreatorSubToolbar = true
+          },
+          onSelectProInspector = {
+            showCreatorSubToolbar = false
+            activeCreatorSubTool = CreatorSubTool.NONE
+            isStyleGalleryExpanded = false
+            onSetCreatorMode(false)
+          },
+          onBackFromCreatorSubToolbar = {
+            activeCreatorSubTool = CreatorSubTool.NONE
+            isStyleGalleryExpanded = false
+            showCreatorSubToolbar = false
+          },
+          onSelectCreatorSubTool = { tool ->
+            activeCreatorSubTool = tool
+            if (tool != CreatorSubTool.CAPTION_STYLES) {
+              isStyleGalleryExpanded = false
+            }
+          },
+        )
+      },
+    ) { innerPadding ->
+      BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+        val isWide = maxWidth >= 820.dp
 
-          // Top-left discreet glass utility pills with strict 48dp x 48dp touch areas: Undo | Redo | Mute
-          Row(
-            modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        val stageCard: @Composable (Modifier) -> Unit = { mod ->
+          Box(
+            modifier =
+              mod
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xFF0C0C10))
+                .border(1.dp, StudioHairline, RoundedCornerShape(22.dp)),
+            contentAlignment = Alignment.Center,
           ) {
-            StageOverlayIconPill(
-              icon = Icons.AutoMirrored.Filled.Undo,
-              contentDescription = "Undo",
-              tint = if (canUndo) Color.White else Color.White.copy(alpha = 0.30f),
-              enabled = canUndo,
-              onClick = onUndo,
-              modifier = Modifier.testTag("undo_button"),
+            KineticPreviewStage(
+              videoUriString = if (showFullscreenPreview) "" else project.videoUriString,
+              durationMs = totalDuration,
+              aspectRatio = project.exportPreferences.aspectRatio,
+              presetId = project.presetId,
+              compositions = project.compositions,
+              analysisReport = project.analysisReport,
+              selectedCompositionId = activeComp?.id,
+              playheadMs = playheadMs,
+              isPlaying = isPlaying && !showFullscreenPreview,
+              isMuted = isMuted,
+              playbackSpeed = playbackSpeed,
+              previewQuality = previewQualityMode,
+              showSafeGuides = showSafeGuides,
+              safeZonePlatform = safeZonePlatform,
+              onPlayheadUpdate = onPlayheadUpdate,
+              onPlayingChanged = { isPlaying = it },
+              onDragCompositionAnchor = { id, ax, ay ->
+                onUpdatePosition(id, ax, ay, SafeRegion.CUSTOM, false)
+              },
+              onPinchScaleComposition = onPinchScaleComposition,
+              modifier = Modifier.fillMaxHeight(),
+              keepSegments = keepSegments,
+              exportState = exportState,
+              isVideoMissing = isVideoMissing,
+              onRelinkVideo = {
+                relinkVideoLauncher.launch(
+                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+              },
+              onPlayerSourceError = onVideoSourceError,
             )
-            StageOverlayIconPill(
-              icon = Icons.AutoMirrored.Filled.Redo,
-              contentDescription = "Redo",
-              tint = if (canRedo) Color.White else Color.White.copy(alpha = 0.30f),
-              enabled = canRedo,
-              onClick = onRedo,
-              modifier = Modifier.testTag("redo_button"),
-            )
-            StageOverlayIconPill(
-              icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-              contentDescription = if (isMuted) "Unmute video" else "Mute video",
-              tint = if (isMuted) StudioCoral else Color.White,
-              onClick = { isMuted = !isMuted },
-              modifier = Modifier.testTag("mute_toggle_button"),
-            )
-          }
 
-          // Top-right discreet glass utility pills with strict 48dp x 48dp touch areas: Guides, Fullscreen, Video
-          Row(
-            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Box(
-              modifier =
-                Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                  .minimumInteractiveComponentSize()
-                  .clip(CircleShape)
-                  .clickable { onCycleSafeZone() }
-                  .testTag("safe_zone_cycle_button"),
-              contentAlignment = Alignment.Center,
+            // Top-left discreet glass utility pills with strict 48dp x 48dp touch areas: Undo | Redo | Mute
+            Row(
+              modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              Surface(
-                color = Color.Black.copy(alpha = 0.56f),
-                shape = CircleShape,
+              StageOverlayIconPill(
+                icon = Icons.AutoMirrored.Filled.Undo,
+                contentDescription = "Undo",
+                tint = if (canUndo) Color.White else Color.White.copy(alpha = 0.30f),
+                enabled = canUndo,
+                onClick = onUndo,
+                modifier = Modifier.testTag("undo_button"),
+              )
+              StageOverlayIconPill(
+                icon = Icons.AutoMirrored.Filled.Redo,
+                contentDescription = "Redo",
+                tint = if (canRedo) Color.White else Color.White.copy(alpha = 0.30f),
+                enabled = canRedo,
+                onClick = onRedo,
+                modifier = Modifier.testTag("redo_button"),
+              )
+              StageOverlayIconPill(
+                icon = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = if (isMuted) "Unmute video" else "Mute video",
+                tint = if (isMuted) StudioCoral else Color.White,
+                onClick = { isMuted = !isMuted },
+                modifier = Modifier.testTag("mute_toggle_button"),
+              )
+            }
+
+            // Top-right discreet glass utility pills with strict 48dp x 48dp touch areas: Guides, Fullscreen, Video
+            Row(
+              modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Box(
                 modifier =
-                  Modifier.height(34.dp)
-                    .border(
-                      1.dp,
-                      if (safeZonePlatform != SafeZonePlatform.NONE || showSafeGuides) StudioCoral.copy(alpha = 0.65f)
-                      else StudioHairline,
-                      CircleShape,
-                    ),
+                  Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .clickable { onCycleSafeZone() }
+                    .testTag("safe_zone_cycle_button"),
+                contentAlignment = Alignment.Center,
               ) {
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                  modifier = Modifier.padding(horizontal = 9.dp),
+                Surface(
+                  color = Color.Black.copy(alpha = 0.56f),
+                  shape = CircleShape,
+                  modifier =
+                    Modifier.height(34.dp)
+                      .border(
+                        1.dp,
+                        if (safeZonePlatform != SafeZonePlatform.NONE || showSafeGuides) StudioCoral.copy(alpha = 0.65f)
+                        else StudioHairline,
+                        CircleShape,
+                      ),
                 ) {
-                  Icon(
-                    imageVector = Icons.Filled.GridOn,
-                    contentDescription = "Cycle safe-zone overlays",
-                    tint =
-                      if (safeZonePlatform != SafeZonePlatform.NONE || showSafeGuides) StudioCoralLight
-                      else Color.White,
-                    modifier = Modifier.size(15.dp),
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Filled.GridOn,
+                      contentDescription = "Cycle safe-zone overlays",
+                      tint =
+                        if (safeZonePlatform != SafeZonePlatform.NONE || showSafeGuides) StudioCoralLight
+                        else Color.White,
+                      modifier = Modifier.size(15.dp),
+                    )
+                    if (safeZonePlatform != SafeZonePlatform.NONE) {
+                      Text(
+                        text = safeZonePlatform.shortLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioCoralLight,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                      )
+                    }
+                  }
+                }
+              }
+              StageOverlayIconPill(
+                icon = Icons.Filled.Fullscreen,
+                contentDescription = "Fullscreen preview",
+                tint = Color.White,
+                onClick = { showFullscreenPreview = true },
+                modifier = Modifier.testTag("fullscreen_preview_button"),
+              )
+              StageOverlayIconPill(
+                icon = Icons.Filled.Movie,
+                contentDescription = if (project.videoUriString.isBlank()) "Attach video" else "Replace video",
+                tint = if (project.videoUriString.isBlank()) StudioCoralLight else Color.White,
+                onClick = {
+                  attachVideoLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                   )
-                  if (safeZonePlatform != SafeZonePlatform.NONE) {
-                    Text(
-                      text = safeZonePlatform.shortLabel,
-                      style = MaterialTheme.typography.labelSmall,
-                      color = StudioCoralLight,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      softWrap = false,
+                },
+              )
+            }
+
+            // Integrated Minimal Bottom Scrubber Overlay with 48dp Play, Speed, and Slider controls
+            Row(
+              modifier =
+                Modifier.align(Alignment.BottomCenter)
+                  .fillMaxWidth()
+                  .background(
+                    Brush.verticalGradient(
+                      listOf(Color.Transparent, Color.Black.copy(alpha = 0.76f))
+                    )
+                  )
+                  .padding(horizontal = 8.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              IconButton(
+                onClick = { isPlaying = !isPlaying },
+                modifier = Modifier.size(48.dp).testTag("play_pause_button"),
+              ) {
+                Icon(
+                  imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                  contentDescription = if (isPlaying) "Pause" else "Play",
+                  tint = Color.White,
+                  modifier = Modifier.size(22.dp),
+                )
+              }
+
+              Box(
+                modifier =
+                  Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .clickable {
+                      playbackSpeed =
+                        when (playbackSpeed) {
+                          1.0f -> 1.25f
+                          1.25f -> 1.5f
+                          1.5f -> 0.5f
+                          else -> 1.0f
+                        }
+                    }
+                    .testTag("playback_speed_button"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Surface(
+                  color = Color.Black.copy(alpha = 0.54f),
+                  shape = CircleShape,
+                  modifier = Modifier.border(1.dp, StudioHairline, CircleShape),
+                ) {
+                  Text(
+                    text = "${playbackSpeed}x",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                  )
+                }
+              }
+
+              Slider(
+                value = playheadMs.toFloat().coerceIn(0f, totalDuration.toFloat()),
+                onValueChange = {
+                  isPlaying = false
+                  onPlayheadUpdate(it.toLong())
+                },
+                valueRange = 0f..totalDuration.toFloat(),
+                colors =
+                  SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = Color.White,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.24f),
+                  ),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+              )
+
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(end = 6.dp),
+              ) {
+                Text(
+                  text = formatEditorTimecode(playheadMs),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = Color.White,
+                  fontWeight = FontWeight.Medium,
+                )
+                Text(
+                  text = " / ${formatEditorTimecode(totalDuration)}",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = Color.White.copy(alpha = 0.56f),
+                )
+              }
+            }
+          }
+        }
+
+        val lowerWorkspace: @Composable (Modifier) -> Unit = { mod ->
+          Column(
+            modifier = mod,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            // Unified Non-Blocking Background Progress HUD
+            val hudVisible =
+              autoTranscribeState.isRunning ||
+                backgroundTaskState.isRunning ||
+                exportState is ExportUiState.Exporting
+            AnimatedVisibility(visible = hudVisible) {
+              Box(modifier = Modifier.padding(horizontal = 12.dp)) {
+                when {
+                  autoTranscribeState.isRunning -> {
+                    StudioTaskProgressPill(
+                      stepLabel = autoTranscribeState.stageLabel.ifBlank { "Transcribing speech..." },
+                      progressFraction = autoTranscribeState.progressFraction,
+                      onCancel = onCancelAutoTranscribe,
+                      cancelContentDescription = "Cancel transcription",
+                      cancelButtonTag = "cancel_transcribe_button",
+                    )
+                  }
+                  backgroundTaskState.isRunning -> {
+                    StudioTaskProgressPill(
+                      stepLabel = backgroundTaskState.stepLabel.ifBlank { "Analyzing scene..." },
+                      progressFraction = backgroundTaskState.progressFraction,
+                      onCancel = onCancelBackgroundTask,
+                      cancelContentDescription = "Cancel analysis",
+                      cancelButtonTag = "cancel_analysis_button",
+                    )
+                  }
+                  exportState is ExportUiState.Exporting -> {
+                    StudioTaskProgressPill(
+                      stepLabel =
+                        exportState.stageLabel.ifBlank {
+                          "Rendering ${project.exportPreferences.resolution.label} MP4..."
+                        },
+                      progressFraction = exportState.progressPercent / 100f,
+                      onCancel = onCancelExport,
+                      cancelContentDescription = "Cancel export",
+                      cancelButtonTag = "cancel_export_button",
                     )
                   }
                 }
               }
             }
-            StageOverlayIconPill(
-              icon = Icons.Filled.Fullscreen,
-              contentDescription = "Fullscreen preview",
-              tint = Color.White,
-              onClick = { showFullscreenPreview = true },
-              modifier = Modifier.testTag("fullscreen_preview_button"),
-            )
-            StageOverlayIconPill(
-              icon = Icons.Filled.Movie,
-              contentDescription = if (project.videoUriString.isBlank()) "Attach video" else "Replace video",
-              tint = if (project.videoUriString.isBlank()) StudioCoralLight else Color.White,
-              onClick = {
-                attachVideoLauncher.launch(
-                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                )
-              },
-            )
-          }
 
-          // Integrated Minimal Bottom Scrubber Overlay with 48dp Play, Speed, and Slider controls
-          Row(
-            modifier =
-              Modifier.align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                  Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.74f))
-                  )
-                )
-                .padding(horizontal = 8.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-          ) {
-            IconButton(
-              onClick = { isPlaying = !isPlaying },
-              modifier = Modifier.size(48.dp).testTag("play_pause_button"),
-            ) {
-              Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = Color.White,
-                modifier = Modifier.size(22.dp),
-              )
-            }
-
-            Box(
-              modifier =
-                Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                  .minimumInteractiveComponentSize()
-                  .clip(CircleShape)
-                  .clickable {
-                    playbackSpeed =
-                      when (playbackSpeed) {
-                        1.0f -> 1.25f
-                        1.25f -> 1.5f
-                        1.5f -> 0.5f
-                        else -> 1.0f
-                      }
-                  }
-                  .testTag("playback_speed_button"),
-              contentAlignment = Alignment.Center,
-            ) {
-              Surface(
-                color = Color.Black.copy(alpha = 0.54f),
-                shape = CircleShape,
-                modifier = Modifier.border(1.dp, StudioHairline, CircleShape),
+            if (!isProInspectorActive) {
+              // CapCut-style Multi-Track Timeline Workspace (Middle Area) + Contextual Macros + Creator Trays
+              Column(
+                modifier =
+                  Modifier.weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                Text(
-                  text = "${playbackSpeed}x",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = Color.White,
-                  maxLines = 1,
-                  softWrap = false,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                )
-              }
-            }
-
-            Slider(
-              value = playheadMs.toFloat().coerceIn(0f, totalDuration.toFloat()),
-              onValueChange = {
-                isPlaying = false
-                onPlayheadUpdate(it.toLong())
-              },
-              valueRange = 0f..totalDuration.toFloat(),
-              colors =
-                SliderDefaults.colors(
-                  thumbColor = Color.White,
-                  activeTrackColor = Color.White,
-                  inactiveTrackColor = Color.White.copy(alpha = 0.24f),
-                ),
-              modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            )
-
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier.padding(end = 6.dp),
-            ) {
-              Text(
-                text = formatEditorTimecode(playheadMs),
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White,
-                fontWeight = FontWeight.Medium,
-              )
-              Text(
-                text = " / ${formatEditorTimecode(totalDuration)}",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.56f),
-              )
-            }
-          }
-        }
-      }
-
-      val controlsDeck: @Composable (Modifier) -> Unit = { mod ->
-        Column(
-          modifier = mod,
-          verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-          // Unified Non-Blocking Background Progress HUD (Transcribing Audio / Analyzing Scene / Exporting MP4)
-          val hudVisible =
-            autoTranscribeState.isRunning ||
-              backgroundTaskState.isRunning ||
-              exportState is ExportUiState.Exporting
-          AnimatedVisibility(visible = hudVisible) {
-            when {
-              autoTranscribeState.isRunning -> {
-                StudioTaskProgressPill(
-                  stepLabel = autoTranscribeState.stageLabel.ifBlank { "Transcribing speech..." },
-                  progressFraction = autoTranscribeState.progressFraction,
-                  onCancel = onCancelAutoTranscribe,
-                  cancelContentDescription = "Cancel transcription",
-                  cancelButtonTag = "cancel_transcribe_button",
-                )
-              }
-              backgroundTaskState.isRunning -> {
-                StudioTaskProgressPill(
-                  stepLabel = backgroundTaskState.stepLabel.ifBlank { "Analyzing scene..." },
-                  progressFraction = backgroundTaskState.progressFraction,
-                  onCancel = onCancelBackgroundTask,
-                  cancelContentDescription = "Cancel analysis",
-                  cancelButtonTag = "cancel_analysis_button",
-                )
-              }
-              exportState is ExportUiState.Exporting -> {
-                StudioTaskProgressPill(
-                  stepLabel =
-                    exportState.stageLabel.ifBlank {
-                      "Rendering ${project.exportPreferences.resolution.label} MP4..."
-                    },
-                  progressFraction = exportState.progressPercent / 100f,
-                  onCancel = onCancelExport,
-                  cancelContentDescription = "Cancel export",
-                  cancelButtonTag = "cancel_export_button",
-                )
-              }
-            }
-          }
-
-          // Two Clean Modes: Creator Mode | Pro Inspector (strict 48dp minimum touch targets)
-          Row(
-            modifier =
-              Modifier.fillMaxWidth()
-                .clip(CircleShape)
-                .background(StudioCard)
-                .border(1.dp, StudioHairlineStrong, CircleShape)
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Surface(
-              color = if (isCreatorMode) StudioCoral else Color.Transparent,
-              shape = CircleShape,
-              modifier =
-                Modifier.weight(1f)
-                  .heightIn(min = 48.dp)
-                  .minimumInteractiveComponentSize()
-                  .clip(CircleShape)
-                  .clickable { onSetCreatorMode(true) }
-                  .testTag("editor_mode_creator"),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Text(
-                  text = "Creator Mode",
-                  style = MaterialTheme.typography.labelLarge,
-                  fontWeight = FontWeight.SemiBold,
-                  color = if (isCreatorMode) Color.White else StudioTextSecondary,
-                  maxLines = 1,
-                  softWrap = false,
-                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-              }
-            }
-            Surface(
-              color = if (!isCreatorMode) StudioCoral else Color.Transparent,
-              shape = CircleShape,
-              modifier =
-                Modifier.weight(1f)
-                  .heightIn(min = 48.dp)
-                  .minimumInteractiveComponentSize()
-                  .clip(CircleShape)
-                  .clickable { onSetCreatorMode(false) }
-                  .testTag("editor_mode_pro"),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Text(
-                  text = "Pro Inspector",
-                  style = MaterialTheme.typography.labelLarge,
-                  fontWeight = FontWeight.SemiBold,
-                  color = if (!isCreatorMode) Color.White else StudioTextSecondary,
-                  maxLines = 1,
-                  softWrap = false,
-                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-              }
-            }
-          }
-
-          if (isCreatorMode) {
-            CreatorModeQuickPanel(
-              project = project,
-              activeComp = activeComp,
-              playheadMs = playheadMs,
-              totalDurationMs = totalDuration,
-              waveformBins = effectiveWaveformBins,
-              beatTimestampsMs = displayedBeats,
-              isSilenceTrimmed = keepSegments.isNotEmpty(),
-              savedSilenceMs = savedSilenceMs,
-              customPresets = customPresets,
-              safeZonePlatform = safeZonePlatform,
-              isBusy = isBusy,
-              asrEnginePreference = asrEnginePreference,
-              isUnder4GbRam = isUnder4GbRam,
-              speechLanguageTag = speechLanguageTag,
-              onSetAsrEnginePreference = onSetAsrEnginePreference,
-              onSetSpeechLanguageTag = onSetSpeechLanguageTag,
-              onApplyPreset = onApplyPreset,
-              onScaleAllText = onScaleAllText,
-              onSetAllHeight = onSetAllHeight,
-              onSetAllEnergy = onSetAllEnergy,
-              onSetAllKaraokeMode = onSetAllKaraokeMode,
-              onApplyHookPacing = onApplyHookPacing,
-              onCycleSafeZone = onCycleSafeZone,
-              onToggleDepthMask = { activeComp?.let { onToggleDepthMask(it.id) } },
-              onAutoTranscribe = onAutoTranscribeVideo,
-              onBeatSync = onBeatSync,
-              onTrimSilences = onTrimSilences,
-              onRestoreOriginalCut = onRestoreOriginalCut,
-              onOpenScriptEditor = {
-                onSetCreatorMode(false)
-                activeTool = EditorTool.TIMING
-              },
-              onSelectComposition = { compId ->
-                isPlaying = false
-                project.compositions.firstOrNull { it.id == compId }?.let { c ->
-                  onPlayheadUpdate(c.startMs + 80L)
-                }
-                onSelectComposition(compId)
-              },
-              onUpdateTiming = onUpdateTiming,
-              onWordClickSeek = { ms ->
-                isPlaying = false
-                onPlayheadUpdate(ms)
-              },
-              onWordQuickEdit = onQuickEditWord,
-              onWordDelete = onDeleteWord,
-            )
-          } else {
-            // Four Signature Apple-Minimal Tool Tiles: Style | Theme | Font | Timing
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-              EditorToolTile(
-                label = EditorTool.STYLE.label,
-                selected = activeTool == EditorTool.STYLE,
-                glyphText = "TT",
-                onClick = { activeTool = EditorTool.STYLE },
-                modifier = Modifier.weight(1f).testTag(EditorTool.STYLE.tag),
-              )
-              EditorToolTile(
-                label = EditorTool.THEME.label,
-                selected = activeTool == EditorTool.THEME,
-                icon = Icons.Outlined.Palette,
-                onClick = { activeTool = EditorTool.THEME },
-                modifier = Modifier.weight(1f).testTag(EditorTool.THEME.tag),
-              )
-              EditorToolTile(
-                label = EditorTool.FONT.label,
-                selected = activeTool == EditorTool.FONT,
-                glyphText = "Aa",
-                onClick = { activeTool = EditorTool.FONT },
-                modifier = Modifier.weight(1f).testTag(EditorTool.FONT.tag),
-              )
-              EditorToolTile(
-                label = EditorTool.TIMING.label,
-                selected = activeTool == EditorTool.TIMING,
-                icon = Icons.Rounded.Tune,
-                onClick = { activeTool = EditorTool.TIMING },
-                modifier = Modifier.weight(1f).testTag(EditorTool.TIMING.tag),
-              )
-            }
-
-            // Active Tool Workspace Content with silky spring/fade transitions
-            AnimatedContent(
-            targetState = activeTool,
-            transitionSpec = {
-              (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                slideInVertically(initialOffsetY = { it / 16 }, animationSpec = tween(220))) togetherWith
-                fadeOut(tween(140))
-            },
-            label = "editor_tool_content",
-          ) { tool ->
-            when (tool) {
-              EditorTool.STYLE ->
-                StyleQuickPanel(
-                  project = project,
-                  activeComp = activeComp,
-                  selectedElementId = selectedElementId,
-                  applyScope = applyScope,
-                  fontsVersion = fontsVersion,
-                  isBusy = isBusy,
-                  autoTranscribeState = autoTranscribeState,
-                  onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
-                  onScopeChange = { applyScope = it },
-                  onSelectFontForLayer = { elId, fontId ->
-                    activeComp?.let { comp ->
-                      onPatchElementStyle(
-                        comp.id,
-                        elId,
-                        applyScope,
-                        ElementStylePatch(fontFamilyId = fontId),
-                        true,
-                      )
-                    }
-                  },
-                  onApplyPreset = onApplyPreset,
-                  onApplyHookPacing = onApplyHookPacing,
-                  onOpenFontTab = { activeTool = EditorTool.FONT },
-                  onGenerate = onGenerateCompositions,
-                  onAutoTranscribe = onAutoTranscribeVideo,
-                  onSelectComposition = { comp ->
-                    isPlaying = false
-                    onPlayheadUpdate(comp.startMs + 80L)
-                    onSelectComposition(comp.id)
-                  },
-                  onOpenTimingTab = { activeTool = EditorTool.TIMING },
-                )
-
-              EditorTool.THEME ->
-                ThemeWorkspacePanel(
-                  activeComp = activeComp,
-                  selectedElementId = selectedElementId,
-                  applyScope = applyScope,
-                  onScopeChange = { applyScope = it },
-                  onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
-                  onAddElement = { if (activeComp != null) showAddElementDialog = true },
-                  onUpdateElementText = { elId, text ->
-                    activeComp?.let { onUpdateElementText(it.id, elId, text) }
-                  },
-                  onDeleteElement = { elId ->
-                    activeComp?.let { onDeleteElement(it.id, elId) }
-                  },
-                  onPatchStyle = { elId, patch, record ->
-                    activeComp?.let { comp ->
-                      onPatchElementStyle(comp.id, elId, applyScope, patch, record)
-                    }
-                  },
-                  onResetElementStyle = { elId ->
-                    activeComp?.let { comp -> onResetElementStyle(comp.id, elId) }
-                  },
-                  onToggleDepthMask = { activeComp?.let { onToggleDepthMask(it.id) } },
-                )
-
-              EditorTool.FONT ->
-                FontWorkspacePanel(
-                  project = project,
-                  activeComp = activeComp,
-                  selectedElementId = selectedElementId,
-                  applyScope = applyScope,
-                  fontsVersion = fontsVersion,
-                  onScopeChange = { applyScope = it },
-                  onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
-                  onAddElement = { if (activeComp != null) showAddElementDialog = true },
-                  onPatchStyle = { elId, patch, record ->
-                    activeComp?.let { comp ->
-                      onPatchElementStyle(comp.id, elId, applyScope, patch, record)
-                    }
-                  },
-                  onResetElementStyle = { elId ->
-                    activeComp?.let { comp -> onResetElementStyle(comp.id, elId) }
-                  },
-                  onApplyPairing = onApplyPairing,
-                )
-
-              EditorTool.TIMING ->
-                TimingWorkspacePanel(
-                  project = project,
-                  activeComp = activeComp,
-                  playheadMs = playheadMs,
+                VisualCaptionTimeline(
+                  compositions = project.compositions,
+                  waveformBins = effectiveWaveformBins,
                   totalDurationMs = totalDuration,
-                  isBusy = isBusy,
-                  speechState = speechState,
-                  autoTranscribeState = autoTranscribeState,
-                  transcribedSegments = transcribedSegments,
-                  speechLanguageTag = speechLanguageTag,
-                  voicePackStatuses = voicePackStatuses,
-                  onDownloadOfflinePack = { onDownloadVoicePackForLanguage(speechLanguageTag) },
-                  onSeekMs = { ms ->
+                  playheadMs = playheadMs,
+                  selectedCompositionId = timelineSelectedComp?.id,
+                  onSeekPlayhead = { ms ->
                     isPlaying = false
                     onPlayheadUpdate(ms)
                   },
-                  onSelectComposition = { comp ->
+                  onSelectComposition = { compId ->
                     isPlaying = false
-                    onPlayheadUpdate(comp.startMs + 80L)
-                    onSelectComposition(comp.id)
+                    timelineSelectedCompId = compId
+                    onSelectComposition(compId)
                   },
-                  onJumpPrevCaption = {
-                    val prev = project.compositions.lastOrNull { it.startMs < playheadMs - 100L }
-                    if (prev != null) {
-                      onPlayheadUpdate(prev.startMs)
-                      onSelectComposition(prev.id)
-                    }
+                  onDeselectComposition = {
+                    timelineSelectedCompId = null
                   },
-                  onJumpNextCaption = {
-                    val next = project.compositions.firstOrNull { it.startMs > playheadMs + 100L }
-                    if (next != null) {
-                      onPlayheadUpdate(next.startMs)
-                      onSelectComposition(next.id)
-                    }
-                  },
-                  onGenerate = onGenerateCompositions,
-                  onAutoTranscribe = onAutoTranscribeVideo,
-                  onSplit = { activeComp?.let { onSplitComposition(it.id) } },
-                  onMerge = { activeComp?.let { onMergeWithNext(it.id) } },
-                  onDelete = { activeComp?.let { onDeleteComposition(it.id) } },
-                  onAddElement = { if (activeComp != null) showAddElementDialog = true },
-                  onUpdateTiming = onUpdateTiming,
-                  onToggleDepthMask = { activeComp?.let { onToggleDepthMask(it.id) } },
-                  onUpdateTranscript = onUpdateTranscript,
-                  onUpdateSegmentText = onUpdateSegmentText,
-                  onImportSubtitles = {
-                    subtitlePickerLauncher.launch(arrayOf("text/*", "application/x-subrip"))
-                  },
-                  onToggleDictation = {
-                    if (speechState.isListening) {
-                      onStopDictation()
-                    } else {
-                      val hasMic =
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                          PackageManager.PERMISSION_GRANTED
-                      if (hasMic) onStartDictation()
-                      else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
-                  },
-                  onEditWordTiming = { idx ->
-                    project.wordTimings.getOrNull(idx)?.let { wt ->
-                      isPlaying = false
-                      onPlayheadUpdate(wt.startMs)
-                    }
-                    editingWordIndex = idx
-                  },
-                  onApplyAnimation = onApplyAnimation,
-                  waveformBins = effectiveWaveformBins,
+                  onTrimComposition = onUpdateTiming,
                   beatTimestampsMs = displayedBeats,
-                  asrEnginePreference = asrEnginePreference,
-                  isUnder4GbRam = isUnder4GbRam,
-                  onSetAsrEnginePreference = onSetAsrEnginePreference,
+                  videoUriString = project.videoUriString,
+                  sceneChangeTimestampsMs = project.analysisReport.sceneChangeTimestampsMs,
+                  wordTimings = project.wordTimings,
+                  isSilenceTrimmed = keepSegments.isNotEmpty(),
+                  savedSilenceMs = savedSilenceMs,
+                  onQuickEditWord = onQuickEditWord,
+                  onDeleteWord = onDeleteWord,
+                  onSplitComposition = onSplitComposition,
+                  onDeleteComposition = onDeleteComposition,
+                  onTrimSilences = onTrimSilences,
+                  onRestoreOriginalCut = onRestoreOriginalCut,
+                  onBeatSync = onBeatSync,
+                  onAutoTranscribe = onAutoTranscribeVideo,
+                  isBusy = isBusy,
                 )
+
+                // Contextual Quick-Look Macros: Hidden by default; reveals ONLY when a caption block is tapped
+                AnimatedVisibility(
+                  visible = timelineSelectedComp != null && activeCreatorSubTool == CreatorSubTool.NONE,
+                  enter = expandVertically() + fadeIn(),
+                  exit = shrinkVertically() + fadeOut(),
+                ) {
+                  timelineSelectedComp?.let { selected ->
+                    ContextualQuickLookMacrosBar(
+                      selectedComp = selected,
+                      onScaleAllText = onScaleAllText,
+                      onSetAllHeight = onSetAllHeight,
+                      onSetAllEnergy = onSetAllEnergy,
+                      onDismiss = { timelineSelectedCompId = null },
+                    )
+                  }
+                }
+              }
+
+              // Creator Mode Active Bottom Tray (Caption Styles Compact Strip OR Hook & Pacing Sheet)
+              AnimatedVisibility(
+                visible = showCreatorSubToolbar && activeCreatorSubTool != CreatorSubTool.NONE,
+                enter = slideInVertically(tween(220)) { it / 2 } + fadeIn(tween(180)),
+                exit = slideOutVertically(tween(160)) { it / 2 } + fadeOut(tween(140)),
+              ) {
+                when (activeCreatorSubTool) {
+                  CreatorSubTool.CAPTION_STYLES ->
+                    CreatorCaptionStylesStrip(
+                      activePresetId = project.presetId,
+                      customPresets = customPresets,
+                      onApplyPreset = { presetId ->
+                        activeHookPacingTemplate = null
+                        onApplyPreset(presetId)
+                      },
+                      onExpandFullScreen = { isStyleGalleryExpanded = true },
+                    )
+
+                  CreatorSubTool.HOOK_PACING ->
+                    CreatorHookPacingSheet(
+                      activeTemplate = activeHookPacingTemplate,
+                      onSelectTemplate = { tpl ->
+                        activeHookPacingTemplate = tpl
+                        onApplyHookPacing(tpl)
+                      },
+                      onClose = { activeCreatorSubTool = CreatorSubTool.NONE },
+                    )
+
+                  CreatorSubTool.NONE -> Unit
+                }
+              }
+            } else {
+              // Pro Inspector Mode Workspace (4 Tool Tiles + Scrollable Detail Panels)
+              Column(
+                modifier =
+                  Modifier.weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  EditorToolTile(
+                    label = EditorTool.STYLE.label,
+                    selected = activeTool == EditorTool.STYLE,
+                    glyphText = "TT",
+                    onClick = { activeTool = EditorTool.STYLE },
+                    modifier = Modifier.weight(1f).testTag(EditorTool.STYLE.tag),
+                  )
+                  EditorToolTile(
+                    label = EditorTool.THEME.label,
+                    selected = activeTool == EditorTool.THEME,
+                    icon = Icons.Outlined.Palette,
+                    onClick = { activeTool = EditorTool.THEME },
+                    modifier = Modifier.weight(1f).testTag(EditorTool.THEME.tag),
+                  )
+                  EditorToolTile(
+                    label = EditorTool.FONT.label,
+                    selected = activeTool == EditorTool.FONT,
+                    glyphText = "Aa",
+                    onClick = { activeTool = EditorTool.FONT },
+                    modifier = Modifier.weight(1f).testTag(EditorTool.FONT.tag),
+                  )
+                  EditorToolTile(
+                    label = EditorTool.TIMING.label,
+                    selected = activeTool == EditorTool.TIMING,
+                    icon = Icons.Rounded.Tune,
+                    onClick = { activeTool = EditorTool.TIMING },
+                    modifier = Modifier.weight(1f).testTag(EditorTool.TIMING.tag),
+                  )
+                }
+
+                AnimatedContent(
+                  targetState = activeTool,
+                  transitionSpec = {
+                    (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                      slideInVertically(initialOffsetY = { it / 16 }, animationSpec = tween(220))) togetherWith
+                      fadeOut(tween(140))
+                  },
+                  label = "editor_tool_content",
+                ) { tool ->
+                  when (tool) {
+                    EditorTool.STYLE ->
+                      StyleQuickPanel(
+                        project = project,
+                        activeComp = activeComp,
+                        selectedElementId = selectedElementId,
+                        applyScope = applyScope,
+                        fontsVersion = fontsVersion,
+                        isBusy = isBusy,
+                        autoTranscribeState = autoTranscribeState,
+                        onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
+                        onScopeChange = { applyScope = it },
+                        onSelectFontForLayer = { elId, fontId ->
+                          activeComp?.let { comp ->
+                            onPatchElementStyle(
+                              comp.id,
+                              elId,
+                              applyScope,
+                              ElementStylePatch(fontFamilyId = fontId),
+                              true,
+                            )
+                          }
+                        },
+                        onApplyPreset = onApplyPreset,
+                        onApplyHookPacing = { tpl ->
+                          activeHookPacingTemplate = tpl
+                          onApplyHookPacing(tpl)
+                        },
+                        onOpenFontTab = { activeTool = EditorTool.FONT },
+                        onGenerate = onGenerateCompositions,
+                        onAutoTranscribe = onAutoTranscribeVideo,
+                        onSelectComposition = { comp ->
+                          isPlaying = false
+                          onPlayheadUpdate(comp.startMs + 80L)
+                          onSelectComposition(comp.id)
+                        },
+                        onOpenTimingTab = { activeTool = EditorTool.TIMING },
+                      )
+
+                    EditorTool.THEME ->
+                      ThemeWorkspacePanel(
+                        activeComp = activeComp,
+                        selectedElementId = selectedElementId,
+                        applyScope = applyScope,
+                        onScopeChange = { applyScope = it },
+                        onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
+                        onAddElement = { if (activeComp != null) showAddElementDialog = true },
+                        onUpdateElementText = { elId, text ->
+                          activeComp?.let { onUpdateElementText(it.id, elId, text) }
+                        },
+                        onDeleteElement = { elId ->
+                          activeComp?.let { onDeleteElement(it.id, elId) }
+                        },
+                        onPatchStyle = { elId, patch, record ->
+                          activeComp?.let { comp ->
+                            onPatchElementStyle(comp.id, elId, applyScope, patch, record)
+                          }
+                        },
+                        onResetElementStyle = { elId ->
+                          activeComp?.let { comp -> onResetElementStyle(comp.id, elId) }
+                        },
+                        onToggleDepthMask = { activeComp?.let { onToggleDepthMask(it.id) } },
+                      )
+
+                    EditorTool.FONT ->
+                      FontWorkspacePanel(
+                        project = project,
+                        activeComp = activeComp,
+                        selectedElementId = selectedElementId,
+                        applyScope = applyScope,
+                        fontsVersion = fontsVersion,
+                        onScopeChange = { applyScope = it },
+                        onSelectElement = { elId -> activeComp?.let { onSelectElement(it.id, elId) } },
+                        onAddElement = { if (activeComp != null) showAddElementDialog = true },
+                        onPatchStyle = { elId, patch, record ->
+                          activeComp?.let { comp ->
+                            onPatchElementStyle(comp.id, elId, applyScope, patch, record)
+                          }
+                        },
+                        onResetElementStyle = { elId ->
+                          activeComp?.let { comp -> onResetElementStyle(comp.id, elId) }
+                        },
+                        onApplyPairing = onApplyPairing,
+                      )
+
+                    EditorTool.TIMING ->
+                      TimingWorkspacePanel(
+                        project = project,
+                        activeComp = activeComp,
+                        playheadMs = playheadMs,
+                        totalDurationMs = totalDuration,
+                        isBusy = isBusy,
+                        speechState = speechState,
+                        autoTranscribeState = autoTranscribeState,
+                        transcribedSegments = transcribedSegments,
+                        speechLanguageTag = speechLanguageTag,
+                        voicePackStatuses = voicePackStatuses,
+                        onDownloadOfflinePack = { onDownloadVoicePackForLanguage(speechLanguageTag) },
+                        onSeekMs = { ms ->
+                          isPlaying = false
+                          onPlayheadUpdate(ms)
+                        },
+                        onSelectComposition = { comp ->
+                          isPlaying = false
+                          onPlayheadUpdate(comp.startMs + 80L)
+                          onSelectComposition(comp.id)
+                        },
+                        onJumpPrevCaption = {
+                          val prev = project.compositions.lastOrNull { it.startMs < playheadMs - 100L }
+                          if (prev != null) {
+                            onPlayheadUpdate(prev.startMs)
+                            onSelectComposition(prev.id)
+                          }
+                        },
+                        onJumpNextCaption = {
+                          val next = project.compositions.firstOrNull { it.startMs > playheadMs + 100L }
+                          if (next != null) {
+                            onPlayheadUpdate(next.startMs)
+                            onSelectComposition(next.id)
+                          }
+                        },
+                        onGenerate = onGenerateCompositions,
+                        onAutoTranscribe = onAutoTranscribeVideo,
+                        onSplit = { activeComp?.let { onSplitComposition(it.id) } },
+                        onMerge = { activeComp?.let { onMergeWithNext(it.id) } },
+                        onDelete = { activeComp?.let { onDeleteComposition(it.id) } },
+                        onAddElement = { if (activeComp != null) showAddElementDialog = true },
+                        onUpdateTiming = onUpdateTiming,
+                        onToggleDepthMask = { activeComp?.let { onToggleDepthMask(it.id) } },
+                        onUpdateTranscript = onUpdateTranscript,
+                        onUpdateSegmentText = onUpdateSegmentText,
+                        onImportSubtitles = {
+                          subtitlePickerLauncher.launch(arrayOf("text/*", "application/x-subrip"))
+                        },
+                        onToggleDictation = {
+                          if (speechState.isListening) {
+                            onStopDictation()
+                          } else {
+                            val hasMic =
+                              ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                            if (hasMic) onStartDictation()
+                            else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                          }
+                        },
+                        onEditWordTiming = { idx ->
+                          project.wordTimings.getOrNull(idx)?.let { wt ->
+                            isPlaying = false
+                            onPlayheadUpdate(wt.startMs)
+                          }
+                          editingWordIndex = idx
+                        },
+                        onApplyAnimation = onApplyAnimation,
+                        waveformBins = effectiveWaveformBins,
+                        beatTimestampsMs = displayedBeats,
+                        asrEnginePreference = asrEnginePreference,
+                        isUnder4GbRam = isUnder4GbRam,
+                        onSetAsrEnginePreference = onSetAsrEnginePreference,
+                      )
+                  }
+                }
+                Spacer(Modifier.height(12.dp))
               }
             }
           }
         }
-      }
 
-      if (isWide) {
-        Row(
-          modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
-          horizontalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-          stageCard(Modifier.weight(1f).fillMaxHeight())
-          controlsDeck(
-            Modifier.weight(1.05f)
-              .fillMaxHeight()
-              .verticalScroll(rememberScrollState())
-              .padding(bottom = 12.dp)
-          )
-        }
-      } else {
-        Column(
-          modifier =
-            Modifier.fillMaxSize()
-              .verticalScroll(rememberScrollState())
-              .navigationBarsPadding()
-              .padding(horizontal = 16.dp),
-          verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-          stageCard(Modifier.fillMaxWidth().height(328.dp))
-          controlsDeck(Modifier.fillMaxWidth().padding(bottom = 24.dp))
+        if (isWide) {
+          Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+          ) {
+            stageCard(Modifier.weight(1f).fillMaxHeight())
+            lowerWorkspace(Modifier.weight(1.05f).fillMaxHeight())
+          }
+        } else {
+          // CapCut Mobile Proportions: Top ~48% Video Playback Stage, Middle ~52% Unified NLE Workspace
+          Column(modifier = Modifier.fillMaxSize()) {
+            stageCard(
+              Modifier.fillMaxWidth()
+                .weight(0.48f)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+            lowerWorkspace(
+              Modifier.fillMaxWidth()
+                .weight(0.52f)
+            )
+          }
         }
       }
+    }
+
+    // Animated Full-Screen Style Gallery Page expanded via the `^` button on the Caption Styles strip
+    AnimatedVisibility(
+      visible = isStyleGalleryExpanded,
+      enter = slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
+      exit = slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(150)),
+    ) {
+      FullScreenStyleGalleryOverlay(
+        activePresetId = project.presetId,
+        customPresets = customPresets,
+        onApplyPreset = { presetId ->
+          activeHookPacingTemplate = null
+          onApplyPreset(presetId)
+        },
+        onCollapse = { isStyleGalleryExpanded = false },
+      )
     }
   }
 
@@ -1016,6 +1134,13 @@ fun EditorScreen(
             modifier = Modifier.fillMaxHeight(),
             keepSegments = keepSegments,
             exportState = exportState,
+            isVideoMissing = isVideoMissing,
+            onRelinkVideo = {
+              relinkVideoLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+              )
+            },
+            onPlayerSourceError = onVideoSourceError,
           )
         }
         Row(
@@ -1213,6 +1338,69 @@ fun EditorScreen(
         },
       )
     }
+  }
+
+  // Clean Relink Video Prompt for legacy projects whose source video file is missing or revoked
+  if (isVideoMissing && dismissedRelinkForProjectId != project.id) {
+    AlertDialog(
+      onDismissRequest = { dismissedRelinkForProjectId = project.id },
+      containerColor = StudioCard,
+      shape = RoundedCornerShape(24.dp),
+      title = {
+        Text(
+          text = stringResource(R.string.relink_video_dialog_title),
+          style = MaterialTheme.typography.titleLarge,
+          color = StudioTextPrimary,
+        )
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Text(
+            text = stringResource(R.string.relink_video_dialog_message, project.title),
+            style = MaterialTheme.typography.bodyMedium,
+            color = StudioTextSecondary,
+          )
+          TextButton(
+            onClick = { relinkDocumentLauncher.launch(arrayOf("video/*")) },
+            modifier = Modifier.heightIn(min = 48.dp).testTag("relink_video_browse_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.relink_video_browse_files),
+              color = StudioCoralLight,
+              fontWeight = FontWeight.Medium,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            relinkVideoLauncher.launch(
+              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+            )
+          },
+          shape = CircleShape,
+          colors = ButtonDefaults.buttonColors(containerColor = StudioCoral, contentColor = Color.White),
+          modifier = Modifier.heightIn(min = 48.dp).testTag("relink_video_dialog_button"),
+        ) {
+          Text(
+            text = stringResource(R.string.relink_video_cta),
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = { dismissedRelinkForProjectId = project.id },
+          modifier = Modifier.heightIn(min = 48.dp).testTag("relink_video_dismiss_button"),
+        ) {
+          Text(
+            text = stringResource(R.string.relink_video_later),
+            color = StudioTextSecondary,
+          )
+        }
+      },
+    )
   }
 }
 

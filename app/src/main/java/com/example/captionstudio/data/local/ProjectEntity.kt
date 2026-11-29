@@ -19,4 +19,5 @@ data class ProjectEntity(
   val exportPreferencesJson: String,
   val createdAtMs: Long,
   val updatedAtMs: Long,
+  val isDraft: Boolean = true,
 )

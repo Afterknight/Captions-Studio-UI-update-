@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -87,17 +88,32 @@ data class BackgroundTaskHudState(
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
   private val db = AppDatabase.getInstance(application)
-  private val projectRepo = ProjectRepository(db.projectDao())
+  private val projectRepo = ProjectRepository(db.projectDao(), application.applicationContext)
   private val settingsRepo = SettingsRepository(application)
   private val speechManager = SpeechTranscriptionManager(application)
   private val autoTranscriber = VideoAutoTranscriber(application)
   private val persistMutex = Mutex()
+  private val autoSaveLock = Any()
+  @Volatile private var pendingAutoSaveProject: CaptionProject? = null
+  private var autoSaveJob: Job? = null
+  @Volatile private var exportingProjectId: String? = null
 
   init {
     FontRegistry.loadCachedCustomFonts(application)
     viewModelScope.launch {
       settingsRepo.customPresets.collect { list ->
         PresetCatalog.registerCustomPresets(list)
+      }
+    }
+    viewModelScope.launch {
+      VideoExportCoordinator.state(application).collect { state ->
+        if (state is ExportUiState.Completed) {
+          val exportedId = exportingProjectId ?: _activeProject.value?.id
+          if (exportedId != null) {
+            exportingProjectId = null
+            markProjectExported(exportedId)
+          }
+        }
       }
     }
   }
@@ -241,6 +257,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   private val _audioWaveformBins = MutableStateFlow<List<Float>>(emptyList())
   val audioWaveformBins: StateFlow<List<Float>> = _audioWaveformBins.asStateFlow()
 
+  private val _isActiveVideoMissing = MutableStateFlow(false)
+  val isActiveVideoMissing: StateFlow<Boolean> = _isActiveVideoMissing.asStateFlow()
+
   private var audioFeatureHydrateJob: Job? = null
 
   init {
@@ -333,6 +352,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun openProject(projectId: String) {
+    if (_activeProject.value?.id != projectId) {
+      flushPendingAutoSave()
+    }
+    _isActiveVideoMissing.value = false
     val cached = projects.value.firstOrNull { it.id == projectId }
     if (cached != null) {
       val safeCached = ProjectRepository.sanitizeProject(cached)
@@ -374,8 +397,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
       _selectedCompositionId.value = firstComp?.id
       _selectedElementId.value = firstComp?.elements?.firstOrNull()?.id
       if (loaded != null) {
-        refreshAudioWaveformAndBeats(loaded)
+        val missing =
+          withContext(Dispatchers.IO) {
+            ProjectRepository.isVideoSourceMissing(getApplication(), loaded.videoUriString)
+          }
+        if (_activeProject.value?.id == loaded.id) {
+          _isActiveVideoMissing.value = missing
+        }
+        if (!missing) {
+          refreshAudioWaveformAndBeats(loaded)
+        } else {
+          _audioWaveformBins.value = emptyList()
+        }
       } else {
+        _isActiveVideoMissing.value = false
         _audioWaveformBins.value = emptyList()
       }
     }
@@ -436,16 +471,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   suspend fun importVideoAndCreateProject(uri: Uri, title: String): String {
+    flushPendingAutoSave()
     _isBusy.value = true
     _backgroundTaskState.value =
       BackgroundTaskHudState(
         isRunning = true,
-        stepLabel = "Analyzing scene & framing...",
-        progressFraction = 0.25f,
+        stepLabel = "Saving local draft video...",
+        progressFraction = 0.14f,
       )
     return try {
       val ctx = getApplication<Application>()
-      val meta = VideoAnalysisService.extractMetadata(ctx, uri)
+      val projectId = UUID.randomUUID().toString()
+      val persistedUriString = projectRepo.persistDraftVideo(projectId, uri)
+      val workingUri =
+        if (persistedUriString.isNotBlank()) Uri.parse(persistedUriString) else uri
+
+      _backgroundTaskState.value =
+        BackgroundTaskHudState(
+          isRunning = true,
+          stepLabel = "Analyzing scene & framing...",
+          progressFraction = 0.35f,
+        )
+      val meta = VideoAnalysisService.extractMetadata(ctx, workingUri)
       _backgroundTaskState.value =
         BackgroundTaskHudState(
           isRunning = true,
@@ -454,7 +501,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
       val analysis =
         try {
-          VideoAnalysisService.analyzeLocally(ctx, uri, meta)
+          VideoAnalysisService.analyzeLocally(ctx, workingUri, meta)
         } catch (ce: CancellationException) {
           throw ce
         } catch (_: Throwable) {
@@ -465,16 +512,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
       val created =
         projectRepo.createProject(
           title = title,
-          videoUriString = uri.toString(),
+          videoUriString = persistedUriString.ifBlank { uri.toString() },
           metadata = meta,
           presetId = PresetCatalog.DEFAULT_PRESET_ID,
           analysisReport = analysis,
+          projectId = projectId,
+          isDraft = true,
         )
       _activeProject.value = created
+      _isActiveVideoMissing.value = false
       undoStack.clear()
       redoStack.clear()
       refreshUndoFlags()
       _playheadMs.value = 0L
+      _thumbnailRefreshNonce.value += 1
       _statusBanner.value = analysis.summary
       if (meta.hasAudio) {
         activeTranscribeJob?.cancel()
@@ -491,6 +542,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   suspend fun createBlankProject(title: String, loadReferenceShowcase: Boolean): String {
+    flushPendingAutoSave()
     val preset = PresetCatalog.findById(PresetCatalog.DEFAULT_PRESET_ID)
     val meta = VideoMetadata(durationMs = 12000L, width = 1080, height = 1920, hasAudio = false)
     val transcript =
@@ -529,8 +581,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         initialTranscript = transcript,
         initialWordTimings = timings,
         initialCompositions = comps,
+        isDraft = true,
       )
     _activeProject.value = created
+    _isActiveVideoMissing.value = false
     _transcribedSegments.value =
       if (timings.isNotEmpty()) VoskVideoTranscriptionService.segmentRecognizedWords(timings)
       else emptyList()
@@ -552,36 +606,55 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _backgroundTaskState.value =
           BackgroundTaskHudState(
             isRunning = true,
-            stepLabel = "Analyzing scene & framing...",
-            progressFraction = 0.25f,
+            stepLabel = "Saving local draft video...",
+            progressFraction = 0.18f,
           )
         try {
           val ctx = getApplication<Application>()
-          val meta = VideoAnalysisService.extractMetadata(ctx, uri)
+          val persistedUriString = projectRepo.persistDraftVideo(current.id, uri)
+          val workingUri =
+            if (persistedUriString.isNotBlank()) Uri.parse(persistedUriString) else uri
+
+          _backgroundTaskState.value =
+            BackgroundTaskHudState(
+              isRunning = true,
+              stepLabel = "Analyzing scene & framing...",
+              progressFraction = 0.40f,
+            )
+          val meta = VideoAnalysisService.extractMetadata(ctx, workingUri)
           _backgroundTaskState.value =
             BackgroundTaskHudState(
               isRunning = true,
               stepLabel = "Detecting subjects & safe zones...",
-              progressFraction = 0.65f,
+              progressFraction = 0.72f,
             )
           val analysis =
             try {
-              VideoAnalysisService.analyzeLocally(ctx, uri, meta)
+              VideoAnalysisService.analyzeLocally(ctx, workingUri, meta)
             } catch (ce: CancellationException) {
               throw ce
             } catch (_: Throwable) {
               current.analysisReport
             }
+          val latest = _activeProject.value?.takeIf { it.id == current.id } ?: current
           val updated =
-            current.copy(
-              videoUriString = uri.toString(),
+            latest.copy(
+              videoUriString = persistedUriString.ifBlank { uri.toString() },
               metadata = meta,
-              analysisReport = analysis,
+              analysisReport =
+                analysis.copy(
+                  keepSegments = latest.analysisReport.keepSegments,
+                  originalCompositionsBackup = latest.analysisReport.originalCompositionsBackup,
+                  originalWordTimingsBackup = latest.analysisReport.originalWordTimingsBackup,
+                ),
             )
+          _isActiveVideoMissing.value = false
+          clearVideoThumbnailCache()
+          _thumbnailRefreshNonce.value += 1
           commitMutation(updated)
           _statusBanner.value = analysis.summary
           _backgroundTaskState.value = BackgroundTaskHudState()
-          if (meta.hasAudio && current.transcriptText.isBlank()) {
+          if (meta.hasAudio && latest.transcriptText.isBlank()) {
             runAutoTranscribeInternal(autoCompose = true)
           } else {
             refreshAudioWaveformAndBeats(updated)
@@ -595,22 +668,110 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
       }
   }
 
+  /**
+   * Relinks a missing or expired video source for a legacy project by copying the newly picked
+   * video into persistent draft storage (`filesDir/drafts/{projectId}/source.mp4`) while preserving
+   * all existing captions, timings, styles, and jump-cut metadata intact.
+   */
+  fun relinkVideoToActiveProject(uri: Uri) {
+    val current = _activeProject.value ?: return
+    activeBackgroundJob?.cancel()
+    activeBackgroundJob =
+      viewModelScope.launch {
+        _isBusy.value = true
+        _backgroundTaskState.value =
+          BackgroundTaskHudState(
+            isRunning = true,
+            stepLabel = "Relinking & saving draft video...",
+            progressFraction = 0.35f,
+          )
+        try {
+          val ctx = getApplication<Application>()
+          val persistedUriString = projectRepo.persistDraftVideo(current.id, uri)
+          val workingUri =
+            if (persistedUriString.isNotBlank()) Uri.parse(persistedUriString) else uri
+          val meta = VideoAnalysisService.extractMetadata(ctx, workingUri)
+          val latest = _activeProject.value?.takeIf { it.id == current.id } ?: current
+          val updated =
+            latest.copy(
+              videoUriString = persistedUriString.ifBlank { uri.toString() },
+              metadata = if (meta.durationMs > 0L) meta else latest.metadata,
+            )
+          _isActiveVideoMissing.value = false
+          clearVideoThumbnailCache()
+          _thumbnailRefreshNonce.value += 1
+          commitMutation(updated, recordHistory = false)
+          refreshAudioWaveformAndBeats(updated)
+          _statusBanner.value = "Video relinked & saved safely to draft storage."
+        } catch (_: CancellationException) {
+          _statusBanner.value = "Video relink cancelled."
+        } finally {
+          _isBusy.value = false
+          _backgroundTaskState.value = BackgroundTaskHudState()
+        }
+      }
+  }
+
+  fun markActiveVideoMissing() {
+    _isActiveVideoMissing.value = true
+  }
+
   fun renameProject(projectId: String, newTitle: String) {
+    val trimmed = newTitle.trim()
+    if (trimmed.isEmpty()) return
+    synchronized(autoSaveLock) {
+      pendingAutoSaveProject?.let { pending ->
+        if (pending.id == projectId) {
+          pendingAutoSaveProject = pending.copy(title = trimmed)
+        }
+      }
+    }
     viewModelScope.launch {
-      projectRepo.renameProject(projectId, newTitle)
+      projectRepo.renameProject(projectId, trimmed)
       val current = _activeProject.value
       if (current != null && current.id == projectId) {
-        _activeProject.value = current.copy(title = newTitle.trim())
+        _activeProject.value = current.copy(title = trimmed)
+      }
+    }
+  }
+
+  fun markProjectExported(projectId: String) {
+    synchronized(autoSaveLock) {
+      pendingAutoSaveProject?.let { pending ->
+        if (pending.id == projectId) {
+          pendingAutoSaveProject = pending.copy(isDraft = false)
+        }
+      }
+    }
+    val current = _activeProject.value
+    if (current != null && current.id == projectId && current.isDraft) {
+      _activeProject.value = current.copy(isDraft = false)
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      persistMutex.withLock {
+        projectRepo.markProjectExported(projectId)
       }
     }
   }
 
   fun deleteProject(projectId: String) {
+    synchronized(autoSaveLock) {
+      if (pendingAutoSaveProject?.id == projectId) {
+        autoSaveJob?.cancel()
+        autoSaveJob = null
+        pendingAutoSaveProject = null
+      }
+    }
     viewModelScope.launch {
-      projectRepo.deleteProject(projectId)
+      persistMutex.withLock {
+        projectRepo.deleteProject(projectId)
+      }
       if (_activeProject.value?.id == projectId) {
         _activeProject.value = null
+        _isActiveVideoMissing.value = false
       }
+      clearVideoThumbnailCache()
+      _thumbnailRefreshNonce.value += 1
     }
   }
 
@@ -640,7 +801,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     _transcribedSegments.value = VoskVideoTranscriptionService.segmentRecognizedWords(restored.wordTimings)
     refreshAudioWaveformAndBeats(restored)
     refreshUndoFlags()
-    persistValidatedProjectAsync(restored)
+    scheduleAutoSave(restored)
   }
 
   fun redo() {
@@ -652,7 +813,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     _transcribedSegments.value = VoskVideoTranscriptionService.segmentRecognizedWords(restored.wordTimings)
     refreshAudioWaveformAndBeats(restored)
     refreshUndoFlags()
-    persistValidatedProjectAsync(restored)
+    scheduleAutoSave(restored)
   }
 
   private fun commitMutation(updated: CaptionProject, recordHistory: Boolean = true) {
@@ -665,20 +826,67 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
       refreshUndoFlags()
     }
     _activeProject.value = sanitized
-    persistValidatedProjectAsync(sanitized)
+    scheduleAutoSave(sanitized)
   }
 
   /**
-   * Validates compositions cleanly through [CompositionValidator.validateAndRepair] before
-   * persisting updated `compositionsJson` and `analysisReportJson` to Room. Uses a mutex so
-   * concurrent edits never write out-of-order or partially validated states.
+   * Schedules a 300ms debounced perpetual auto-save to Room after every user mutation
+   * (text edits, word edits, timeline trims, canvas drag/pinch, style/preset switches,
+   * macro adjustments, beat sync, and silence trimming).
    */
-  private fun persistValidatedProjectAsync(project: CaptionProject) {
-    viewModelScope.launch(Dispatchers.IO) {
-      persistMutex.withLock {
-        val validatedProject = validateForPersistenceOrNull(project) ?: return@withLock
-        projectRepo.saveProject(validatedProject)
+  private fun scheduleAutoSave(
+    project: CaptionProject,
+    debounceMs: Long = AUTO_SAVE_DEBOUNCE_MS,
+  ) {
+    synchronized(autoSaveLock) {
+      pendingAutoSaveProject = project
+      autoSaveJob?.cancel()
+      autoSaveJob =
+        viewModelScope.launch(Dispatchers.IO) {
+          delay(debounceMs)
+          persistPendingAutoSave()
+        }
+    }
+  }
+
+  private suspend fun persistPendingAutoSave() {
+    val snapshot =
+      synchronized(autoSaveLock) {
+        val next = pendingAutoSaveProject
+        pendingAutoSaveProject = null
+        next
+      } ?: return
+    persistMutex.withLock {
+      val validatedProject =
+        validateForPersistenceOrNull(snapshot) ?: ProjectRepository.sanitizeProject(snapshot)
+      projectRepo.saveProject(validatedProject)
+    }
+  }
+
+  /**
+   * Synchronously flushes any pending debounced auto-save to Room.
+   * Called from [com.example.MainActivity.onPause] and [com.example.MainActivity.onStop]
+   * so swiping away or backgrounding the app never loses the latest edit.
+   */
+  fun flushPendingAutoSave() {
+    val snapshot =
+      synchronized(autoSaveLock) {
+        autoSaveJob?.cancel()
+        autoSaveJob = null
+        val next = pendingAutoSaveProject
+        pendingAutoSaveProject = null
+        next
+      } ?: return
+    try {
+      runBlocking(Dispatchers.IO) {
+        persistMutex.withLock {
+          val validatedProject =
+            validateForPersistenceOrNull(snapshot) ?: ProjectRepository.sanitizeProject(snapshot)
+          projectRepo.saveProject(validatedProject)
+        }
       }
+    } catch (_: Throwable) {
+      // Never crash lifecycle hooks if persistence fails unexpectedly
     }
   }
 
@@ -824,6 +1032,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         compositions = rawComps,
         videoWidthPx = project.metadata.effectiveWidth,
         videoHeightPx = project.metadata.effectiveHeight,
+        analysisReport = project.analysisReport,
       )
 
     _transcribedSegments.value = updatedSegments.mapIndexed { idx, s -> s.copy(index = idx) }
@@ -986,6 +1195,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
               compositions = raw,
               videoWidthPx = latest.metadata.effectiveWidth,
               videoHeightPx = latest.metadata.effectiveHeight,
+              analysisReport = finalAnalysis,
             )
           } else {
             latest.compositions
@@ -1086,6 +1296,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
               compositions = localComps,
               videoWidthPx = project.metadata.effectiveWidth,
               videoHeightPx = project.metadata.effectiveHeight,
+              analysisReport = effectiveAnalysis,
             )
 
           commitMutation(
@@ -1610,6 +1821,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         compositions = restyled,
         videoWidthPx = project.metadata.effectiveWidth,
         videoHeightPx = project.metadata.effectiveHeight,
+        analysisReport = project.analysisReport,
       )
     commitMutation(project.copy(presetId = preset.id, compositions = validated))
     _statusBanner.value = "Applied ${preset.name} preset without altering transcript or timings."
@@ -1935,6 +2147,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         compositions = result.compositions,
         videoWidthPx = project.metadata.effectiveWidth,
         videoHeightPx = project.metadata.effectiveHeight,
+        analysisReport = project.analysisReport,
       )
     commitMutation(project.copy(compositions = validated), recordHistory = true)
     _statusBanner.value =
@@ -2436,7 +2649,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun startExport() {
+    flushPendingAutoSave()
     val project = _activeProject.value ?: return
+    if (project.videoUriString.isNotBlank() &&
+      ProjectRepository.isVideoSourceMissing(getApplication(), project.videoUriString)
+    ) {
+      _isActiveVideoMissing.value = true
+      _statusBanner.value = "Video file is missing — relink it in the editor before exporting."
+      return
+    }
+    exportingProjectId = project.id
     val uri =
       if (project.videoUriString.isBlank()) Uri.EMPTY else Uri.parse(project.videoUriString)
     val effectivePrefs =
@@ -2457,6 +2679,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun cancelExport() {
+    exportingProjectId = null
     VideoExportCoordinator.cancelExport(getApplication())
   }
 
@@ -2465,6 +2688,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   override fun onCleared() {
+    flushPendingAutoSave()
     super.onCleared()
     speechManager.stopListening()
     autoTranscriber.release()
@@ -2472,6 +2696,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   companion object {
+    const val AUTO_SAVE_DEBOUNCE_MS = 300L
     /**
      * Pure deterministic Beat Sync algorithm:
      * Snaps each caption block's entrance (`startMs`) to the nearest audio transient within

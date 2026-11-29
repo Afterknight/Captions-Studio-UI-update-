@@ -9,6 +9,8 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import com.example.captionstudio.domain.model.BackgroundPocket
+import com.example.captionstudio.domain.model.BackgroundPocketRegion
 import com.example.captionstudio.domain.model.FaceAnchorSample
 import com.example.captionstudio.domain.model.NormalizedRect
 import com.example.captionstudio.domain.model.SafeRegion
@@ -241,6 +243,9 @@ object VideoAnalysisService {
     val subjectCentroidX: Float,
     val subjectCentroidY: Float,
     val subjectCoverage: Float,
+    val foregroundCoverage: Float,
+    val silhouetteBoundingBox: NormalizedRect?,
+    val backgroundPockets: List<BackgroundPocket>,
     val isSplitScreen: Boolean,
     val zoneMetrics: Map<SafeRegion, com.example.captionstudio.domain.model.ZoneVisualMetrics>,
   )
@@ -461,6 +466,9 @@ object VideoAnalysisService {
                 subjectCentroidX = subjectMetrics.centroidX,
                 subjectCentroidY = subjectMetrics.centroidY,
                 subjectCoverage = subjectMetrics.coverageFraction,
+                foregroundCoverage = subjectMetrics.foregroundCoverage,
+                silhouetteBoundingBox = subjectMetrics.boundingBox,
+                backgroundPockets = subjectMetrics.backgroundPockets,
                 isSplitScreen = isSplitFrame,
                 zoneMetrics = zoneMetrics,
               )
@@ -524,11 +532,14 @@ object VideoAnalysisService {
           val endMs =
             if (shotIdx < sceneChanges.size) sceneChanges[shotIdx] else metadata.durationMs.coerceAtLeast(samples.last().timestampMs + 500L)
 
-          val avgCoverage = samples.map { it.subjectCoverage }.average().toFloat()
+          val avgCoverage = samples.map { it.subjectCoverage }.average().toFloat().coerceIn(0f, 1f)
+          val avgForegroundCoverage = samples.map { it.foregroundCoverage }.average().toFloat().coerceIn(0f, 1f)
           val avgCx = samples.map { it.subjectCentroidX }.average().toFloat()
           val avgCy = samples.map { it.subjectCentroidY }.average().toFloat()
           val shotSplit = samples.count { it.isSplitScreen } >= max(1, (samples.size + 1) / 2)
           val shotHeadVeto = mergeHeadVetoRects(samples.mapNotNull { it.headVetoRect }, null)
+          val shotSilhouetteBbox = averageNormalizedRects(samples.mapNotNull { it.silhouetteBoundingBox })
+          val shotBackgroundPockets = aggregateBackgroundPockets(samples.map { it.backgroundPockets })
 
           val aggregatedZones =
             candidateSafeZones.associateWith { region ->
@@ -560,13 +571,19 @@ object VideoAnalysisService {
             subjectCentroidX = avgCx,
             subjectCentroidY = avgCy,
             subjectCoverage = avgCoverage,
+            foregroundCoverage = avgForegroundCoverage,
+            silhouetteBoundingBox = shotSilhouetteBbox,
+            backgroundPockets = shotBackgroundPockets,
             isSplitScreen = shotSplit,
             zoneMetrics = aggregatedZones,
             preferredZone = bestZone,
           )
         }
 
-      val avgSubjectCoverage = frameSamples.map { it.subjectCoverage }.average().toFloat()
+      val avgSubjectCoverage = frameSamples.map { it.subjectCoverage }.average().toFloat().coerceIn(0f, 1f)
+      val avgForegroundCoverage = frameSamples.map { it.foregroundCoverage }.average().toFloat().coerceIn(0f, 1f)
+      val globalSilhouetteBbox = averageNormalizedRects(shotAnalyses.mapNotNull { it.silhouetteBoundingBox })
+      val globalBackgroundPockets = aggregateBackgroundPockets(shotAnalyses.map { it.backgroundPockets })
       val isSplitDetected = splitSeamHits >= 2
 
       // Rank global safe regions by average shot score
@@ -587,7 +604,13 @@ object VideoAnalysisService {
           if (faceRectsAll.isNotEmpty() || shotAnalyses.any { it.headVetoRect != null }) {
             append(" • Face-safe lock")
           }
-          if (avgSubjectCoverage > 0.08f) {
+          if (avgForegroundCoverage > 0.84f) {
+            append(" • Close-up ${(avgForegroundCoverage * 100).toInt()}% (foreground guard)")
+          } else if (avgForegroundCoverage > 0.58f) {
+            val topPocket = globalBackgroundPockets.firstOrNull()?.region?.label
+            append(" • Close-up ${(avgForegroundCoverage * 100).toInt()}%")
+            if (topPocket != null) append(" ($topPocket)")
+          } else if (avgSubjectCoverage > 0.08f) {
             append(" • Depth ${(avgSubjectCoverage * 100).toInt()}%")
           }
           if (isSplitDetected) append(" • Split-screen")
@@ -604,6 +627,9 @@ object VideoAnalysisService {
         summary = summary,
         analyzedWithGemini = false,
         subjectCoverageFraction = avgSubjectCoverage,
+        foregroundCoverage = avgForegroundCoverage,
+        silhouetteBoundingBox = globalSilhouetteBbox,
+        backgroundPockets = globalBackgroundPockets,
         isSplitScreenDetected = isSplitDetected,
         shotAnalyses = shotAnalyses,
         faceAnchorSamples = faceAnchorSamples.sortedBy { it.timestampMs },
@@ -781,6 +807,50 @@ object VideoAnalysisService {
       right = all.maxOf { it.right }.coerceIn(0f, 1f),
       bottom = all.maxOf { it.bottom }.coerceIn(0f, 1f),
     )
+  }
+
+  internal fun averageNormalizedRects(rects: List<NormalizedRect>): NormalizedRect? {
+    if (rects.isEmpty()) return null
+    val left = rects.map { it.left }.average().toFloat().coerceIn(0f, 1f)
+    val top = rects.map { it.top }.average().toFloat().coerceIn(0f, 1f)
+    val right = rects.map { it.right }.average().toFloat().coerceIn(left, 1f)
+    val bottom = rects.map { it.bottom }.average().toFloat().coerceIn(top, 1f)
+    return NormalizedRect(left = left, top = top, right = right, bottom = bottom)
+  }
+
+  /**
+   * Aggregates frame-level background pockets into stable shot/video pockets by averaging
+   * geometry and open-background ratio per [BackgroundPocketRegion], ranked largest-first.
+   */
+  internal fun aggregateBackgroundPockets(
+    pocketLists: List<List<BackgroundPocket>>,
+  ): List<BackgroundPocket> {
+    if (pocketLists.isEmpty()) return emptyList()
+    val totalFrames = pocketLists.size.coerceAtLeast(1)
+    val aggregated = mutableListOf<BackgroundPocket>()
+    for (region in BackgroundPocketRegion.entries) {
+      val matches = pocketLists.mapNotNull { list -> list.firstOrNull { it.region == region } }
+      if (matches.isEmpty()) continue
+      // Require the pocket to appear consistently in at least ~40% of sampled frames
+      if (matches.size * 5 < totalFrames * 2 && totalFrames >= 3) continue
+      val avgLeft = matches.map { it.rect.left }.average().toFloat().coerceIn(0f, 1f)
+      val avgTop = matches.map { it.rect.top }.average().toFloat().coerceIn(0f, 1f)
+      val avgRight = matches.map { it.rect.right }.average().toFloat().coerceIn(avgLeft, 1f)
+      val avgBottom = matches.map { it.rect.bottom }.average().toFloat().coerceIn(avgTop, 1f)
+      val width = (avgRight - avgLeft).coerceAtLeast(0f)
+      val height = (avgBottom - avgTop).coerceAtLeast(0f)
+      if (width < 0.04f || height < 0.04f) continue
+      val avgOpen = matches.map { it.openFraction }.average().toFloat().coerceIn(0f, 1f)
+      aggregated.add(
+        BackgroundPocket(
+          region = region,
+          rect = NormalizedRect(avgLeft, avgTop, avgRight, avgBottom),
+          openFraction = avgOpen,
+          areaFraction = width * height * avgOpen,
+        )
+      )
+    }
+    return aggregated.sortedByDescending { it.areaFraction }
   }
 
   data class TimestampedFrame(

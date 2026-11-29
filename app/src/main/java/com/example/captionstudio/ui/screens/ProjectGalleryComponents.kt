@@ -653,6 +653,33 @@ internal fun ProjectGalleryCard(
           }
         }
 
+        // Subtle DRAFT pill on unexported project cards
+        if (project.isDraft) {
+          Surface(
+            color = StudioObsidian.copy(alpha = 0.82f),
+            shape = CircleShape,
+            modifier =
+              Modifier.align(Alignment.TopEnd)
+                .padding(8.dp)
+                .border(1.dp, StudioCoral.copy(alpha = 0.42f), CircleShape)
+                .testTag("project_draft_badge_${project.id}"),
+          ) {
+            Text(
+              text = stringResource(R.string.gallery_badge_draft),
+              style =
+                MaterialTheme.typography.labelSmall.copy(
+                  fontSize = 9.5.sp,
+                  letterSpacing = 0.8.sp,
+                ),
+              fontWeight = FontWeight.SemiBold,
+              color = StudioTextPrimary.copy(alpha = 0.88f),
+              maxLines = 1,
+              softWrap = false,
+              modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+          }
+        }
+
         // Frosted duration pill
         Surface(
           color = StudioObsidian.copy(alpha = 0.78f),

@@ -296,3 +296,98 @@ fun AudioWaveformStrip(
     }
   }
 }
+
+/**
+ * Integrated NLE Audio Waveform Track rendered directly inside the unified multi-track timeline
+ * at exact 1:1 horizontal alignment with the Video Filmstrip and Caption Blocks tracks, featuring
+ * RMS amplitude bars and gold beat-transient ticks with magnetic snap highlights.
+ */
+@Composable
+fun IntegratedAudioWaveformTrack(
+  waveformBins: List<Float>,
+  beatTimestampsMs: List<Long>,
+  playheadMs: Long,
+  totalDurationMs: Long,
+  activeSnappedBeatMs: Long? = null,
+  onTapEmpty: () -> Unit = {},
+  modifier: Modifier = Modifier,
+) {
+  val safeDuration = max(1L, totalDurationMs)
+  val playheadFrac = (playheadMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+  val beatGold = Color(0xFFFFD166)
+  val trackBg = Color(0xFF10131A)
+  val trackBorder = Color(0xFF232836)
+  val playedBarColor = StudioCoral.copy(alpha = 0.78f)
+  val unplayedBarColor = Color(0xFF6CD4FF).copy(alpha = 0.34f)
+
+  Box(
+    modifier =
+      modifier
+        .height(32.dp)
+        .clip(RoundedCornerShape(8.dp))
+        .background(trackBg)
+        .border(1.dp, trackBorder, RoundedCornerShape(8.dp))
+        .pointerInput(Unit) {
+          detectTapGestures { onTapEmpty() }
+        }
+        .testTag("timeline_audio_waveform_track"),
+  ) {
+    Canvas(modifier = Modifier.fillMaxWidth().height(32.dp)) {
+      val midY = size.height / 2f
+      val maxHalfH = size.height * 0.42f
+
+      // Subtle center waveform axis
+      drawLine(
+        color = Color.White.copy(alpha = 0.08f),
+        start = Offset(0f, midY),
+        end = Offset(size.width, midY),
+        strokeWidth = 1f,
+      )
+
+      val bins =
+        if (waveformBins.isNotEmpty()) {
+          waveformBins
+        } else {
+          List(96) { idx ->
+            val wave = kotlin.math.abs(kotlin.math.sin(idx * 0.42f)).toFloat()
+            0.16f + wave * 0.42f
+          }
+        }
+      val slotW = size.width / bins.size.coerceAtLeast(1)
+      val barW = (slotW * 0.56f).coerceIn(1.5f, 4.5f)
+      bins.forEachIndexed { idx, amp ->
+        val cx = (idx + 0.5f) * slotW
+        val halfH = (amp.coerceIn(0.08f, 1f) * maxHalfH).coerceAtLeast(2.2f)
+        val isBeforePlayhead = (cx / size.width.coerceAtLeast(1f)) <= playheadFrac
+        drawRoundRect(
+          color = if (isBeforePlayhead) playedBarColor else unplayedBarColor,
+          topLeft = Offset(cx - barW / 2f, midY - halfH),
+          size = Size(barW, halfH * 2f),
+          cornerRadius = CornerRadius(barW / 2f, barW / 2f),
+        )
+      }
+
+      // Gold beat-transient ticks aligned 1:1 with video duration
+      if (beatTimestampsMs.isNotEmpty()) {
+        beatTimestampsMs.forEach { beatMs ->
+          if (beatMs in 0L..safeDuration) {
+            val bx = (beatMs.toFloat() / safeDuration.toFloat()) * size.width
+            val isSnapped = activeSnappedBeatMs == beatMs
+            drawLine(
+              color = if (isSnapped) beatGold else beatGold.copy(alpha = 0.55f),
+              start = Offset(bx, 2.dp.toPx()),
+              end = Offset(bx, size.height - 2.dp.toPx()),
+              strokeWidth = if (isSnapped) 2.6f else 1.3f,
+            )
+            drawCircle(
+              color = if (isSnapped) Color.White else beatGold,
+              radius = if (isSnapped) 3.dp.toPx() else 1.8.dp.toPx(),
+              center = Offset(bx, 4.dp.toPx()),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+

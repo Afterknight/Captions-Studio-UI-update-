@@ -341,27 +341,27 @@ enum class HookPacingTemplate(
 ) {
   VIRAL_HOOK_KARAOKE_BODY(
     id = "viral_karaoke",
-    title = "Viral Hook + Karaoke",
+    title = "Viral Hook + Karaoke Body",
     subtitle = "0–3s bold impact opener, then color-pop karaoke body",
   ),
   BEHIND_HOOK_SUBTITLE_BODY(
     id = "behind_subtitle",
-    title = "Behind-Subject + Clean",
+    title = "Behind-Subject Hook + Clean Subtitle",
     subtitle = "0–3s behind-subject hero hook, then crisp lower subtitles",
   ),
   IMPACT_HOOK_PILL_BODY(
     id = "impact_pill",
-    title = "Impact Hook + Pill",
+    title = "Impact Hook + Pill Body",
     subtitle = "0–3s oversized yellow hook, then pill-sweep body captions",
   ),
   CINEMATIC_HOOK_MINIMAL(
     id = "cinematic_minimal",
-    title = "Cinema Opener + Minimal",
-    subtitle = "0–3s wide gold headline hook, then quiet minimal body",
+    title = "Cinematic Hook + Minimal",
+    subtitle = "0–3s wide editorial gold hook, then quiet minimal body",
   ),
   UNIFORM_RESET(
     id = "uniform_reset",
-    title = "Reset Uniform",
+    title = "Uniform",
     subtitle = "Match all hook & body captions evenly to current preset",
   ),
 }
@@ -543,6 +543,30 @@ data class ZoneVisualMetrics(
   val isWideAndEmpty: Boolean = false,
 )
 
+@Serializable
+enum class BackgroundPocketRegion(val label: String) {
+  TOP_CROWN("Top Crown"),
+  UPPER_LEFT("Upper Left"),
+  UPPER_RIGHT("Upper Right"),
+  LEFT_MARGIN("Left Margin"),
+  RIGHT_MARGIN("Right Margin"),
+}
+
+@Immutable
+@Serializable
+data class BackgroundPocket(
+  val region: BackgroundPocketRegion = BackgroundPocketRegion.TOP_CROWN,
+  val rect: NormalizedRect = NormalizedRect(0.06f, 0.05f, 0.94f, 0.26f),
+  val openFraction: Float = 0f,
+  val areaFraction: Float = 0f,
+) {
+  val widthFraction: Float
+    get() = (rect.right - rect.left).coerceAtLeast(0f)
+
+  val heightFraction: Float
+    get() = (rect.bottom - rect.top).coerceAtLeast(0f)
+}
+
 @Immutable
 @Serializable
 data class ShotVisualAnalysis(
@@ -552,10 +576,16 @@ data class ShotVisualAnalysis(
   val subjectCentroidX: Float = 0.5f,
   val subjectCentroidY: Float = 0.55f,
   val subjectCoverage: Float = 0f,
+  val foregroundCoverage: Float = 0f,
+  val silhouetteBoundingBox: NormalizedRect? = null,
+  val backgroundPockets: List<BackgroundPocket> = emptyList(),
   val isSplitScreen: Boolean = false,
   val zoneMetrics: Map<SafeRegion, ZoneVisualMetrics> = emptyMap(),
   val preferredZone: SafeRegion = SafeRegion.LOWER_CENTER,
-)
+) {
+  val effectiveForegroundCoverage: Float
+    get() = (if (foregroundCoverage > 0f) foregroundCoverage else subjectCoverage).coerceIn(0f, 1f)
+}
 
 @Immutable
 @Serializable
@@ -594,6 +624,9 @@ data class VideoAnalysisReport(
   val summary: String = "Local heuristic layout ready",
   val analyzedWithGemini: Boolean = false,
   val subjectCoverageFraction: Float = 0f,
+  val foregroundCoverage: Float = 0f,
+  val silhouetteBoundingBox: NormalizedRect? = null,
+  val backgroundPockets: List<BackgroundPocket> = emptyList(),
   val isSplitScreenDetected: Boolean = false,
   val shotAnalyses: List<ShotVisualAnalysis> = emptyList(),
   val faceAnchorSamples: List<FaceAnchorSample> = emptyList(),
@@ -601,7 +634,10 @@ data class VideoAnalysisReport(
   val keepSegments: List<KeepSegment> = emptyList(),
   val originalCompositionsBackup: List<CaptionComposition> = emptyList(),
   val originalWordTimingsBackup: List<WordTiming> = emptyList(),
-)
+) {
+  val effectiveForegroundCoverage: Float
+    get() = (if (foregroundCoverage > 0f) foregroundCoverage else subjectCoverageFraction).coerceIn(0f, 1f)
+}
 
 typealias VideoAnalysisResult = VideoAnalysisReport
 
@@ -691,6 +727,7 @@ data class CaptionProject(
   val exportPreferences: ExportPreferences,
   val createdAtMs: Long,
   val updatedAtMs: Long,
+  val isDraft: Boolean = true,
 )
 
 enum class ApplyScope(val label: String) {

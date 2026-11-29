@@ -58,6 +58,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -132,6 +133,7 @@ fun CaptionStudioApp(
   val transcribedSegments by studioViewModel.transcribedSegments.collectAsStateWithLifecycle()
   val fontsVersion by studioViewModel.fontsVersion.collectAsStateWithLifecycle()
   val audioWaveformBins by studioViewModel.audioWaveformBins.collectAsStateWithLifecycle()
+  val isActiveVideoMissing by studioViewModel.isActiveVideoMissing.collectAsStateWithLifecycle()
 
   var showProSheet by remember { mutableStateOf(false) }
 
@@ -372,11 +374,18 @@ fun CaptionStudioApp(
             onBeatSync = studioViewModel::beatSyncCompositions,
             onTrimSilences = studioViewModel::trimSilencesAutoJumpCut,
             onRestoreOriginalCut = studioViewModel::restoreOriginalCut,
+            isVideoMissing = isActiveVideoMissing,
+            onRelinkVideo = studioViewModel::relinkVideoToActiveProject,
+            onVideoSourceError = studioViewModel::markActiveVideoMissing,
             onOpenExport = {
+              studioViewModel.flushPendingAutoSave()
               studioViewModel.resetExportState()
               navController.navigate(ExportRoute(route.projectId))
             },
-            onBack = { navController.popBackStack() },
+            onBack = {
+              studioViewModel.flushPendingAutoSave()
+              navController.popBackStack()
+            },
           )
         }
       }
@@ -585,6 +594,9 @@ private fun CrashRecoveryDialog(
 class MainActivity : ComponentActivity() {
   private val pendingDeepLinkFlow = MutableStateFlow<String?>(null)
   private val savedCrashLogFlow = MutableStateFlow<String?>(null)
+  private val studioViewModel: StudioViewModel by lazy {
+    ViewModelProvider(this)[StudioViewModel::class.java]
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     // Register before super.onCreate so startup/restore crashes are captured deterministically.
@@ -603,6 +615,7 @@ class MainActivity : ComponentActivity() {
         CaptionStudioApp(
           pendingDeepLink = deepLink,
           onDeepLinkConsumed = { pendingDeepLinkFlow.value = null },
+          studioViewModel = studioViewModel,
         )
         val pendingCrash = crashLog
         if (!pendingCrash.isNullOrBlank()) {
@@ -625,6 +638,16 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  override fun onPause() {
+    studioViewModel.flushPendingAutoSave()
+    super.onPause()
+  }
+
+  override fun onStop() {
+    studioViewModel.flushPendingAutoSave()
+    super.onStop()
   }
 
   override fun onNewIntent(intent: Intent) {

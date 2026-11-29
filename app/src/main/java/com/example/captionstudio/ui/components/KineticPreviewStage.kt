@@ -37,10 +37,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +52,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,7 +80,9 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -206,6 +212,9 @@ fun KineticPreviewStage(
   modifier: Modifier = Modifier,
   keepSegments: List<KeepSegment> = emptyList(),
   exportState: ExportUiState = ExportUiState.Idle,
+  isVideoMissing: Boolean = false,
+  onRelinkVideo: (() -> Unit)? = null,
+  onPlayerSourceError: (() -> Unit)? = null,
 ) {
   val isExporting = exportState is ExportUiState.Exporting
   val context = LocalContext.current
@@ -237,10 +246,10 @@ fun KineticPreviewStage(
   val latestOnPlayingChanged by rememberUpdatedState(onPlayingChanged)
   val latestOnPlayheadUpdate by rememberUpdatedState(onPlayheadUpdate)
 
-  var isBuffering by remember(videoUriString) { mutableStateOf(false) }
-  var playerError by remember(videoUriString) { mutableStateOf<String?>(null) }
+  var isBuffering by remember(videoUriString, isVideoMissing) { mutableStateOf(false) }
+  var playerError by remember(videoUriString, isVideoMissing) { mutableStateOf<String?>(null) }
 
-  val hasVideo = videoUriString.isNotBlank()
+  val hasVideo = videoUriString.isNotBlank() && !isVideoMissing
   var audioEnergyEnvelope by remember(videoUriString) {
     mutableStateOf(
       com.example.captionstudio.media.AudioExtractionService.getCachedNormalizedEnvelope(videoUriString)
@@ -266,7 +275,7 @@ fun KineticPreviewStage(
     remember(keepSegments) { keepSegments.filter { it.sourceEndMs > it.sourceStartMs + 40L } }
   val latestKeepSegments by rememberUpdatedState(validKeepSegments)
   val exoPlayer =
-    remember(videoUriString, isExporting) {
+    remember(videoUriString, isExporting, isVideoMissing) {
       if (hasVideo && !isExporting) {
         ExoPlayer.Builder(context).build().apply {
           videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
@@ -320,7 +329,13 @@ fun KineticPreviewStage(
 
           override fun onPlayerError(error: PlaybackException) {
             isBuffering = false
-            playerError = error.localizedMessage ?: "Unable to decode video preview."
+            val isSourceError = error.errorCode in 2000..2999
+            if (isSourceError && onPlayerSourceError != null) {
+              playerError = null
+              onPlayerSourceError.invoke()
+            } else {
+              playerError = error.localizedMessage ?: "Unable to decode video preview."
+            }
             latestOnPlayingChanged(false)
           }
         }
@@ -831,7 +846,7 @@ fun KineticPreviewStage(
 
     // Minimal Apple-style frosted center Play indicator when paused
     androidx.compose.animation.AnimatedVisibility(
-      visible = !isPlaying && !isBuffering && playerError == null,
+      visible = !isPlaying && !isBuffering && playerError == null && !isVideoMissing,
       enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = 0.85f),
       exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.scaleOut(targetScale = 0.88f),
     ) {
@@ -860,19 +875,93 @@ fun KineticPreviewStage(
       )
     }
 
-    playerError?.let { msg ->
+    if (isVideoMissing) {
       Surface(
-        color = StudioObsidian.copy(alpha = 0.88f),
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.padding(16.dp),
+        color = StudioObsidian.copy(alpha = 0.90f),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.padding(16.dp).testTag("relink_video_stage_card"),
       ) {
         Column(
-          modifier = Modifier.padding(14.dp),
+          modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
           horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CaptionRed)
-          Text(msg, style = MaterialTheme.typography.bodyMedium, color = StudioTextPrimary)
+          Icon(
+            imageVector = Icons.Filled.LinkOff,
+            contentDescription = null,
+            tint = com.example.ui.theme.StudioCoral,
+            modifier = Modifier.size(28.dp),
+          )
+          Text(
+            text = stringResource(R.string.relink_video_stage_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = StudioTextPrimary,
+            textAlign = TextAlign.Center,
+          )
+          Text(
+            text = stringResource(R.string.relink_video_stage_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary,
+            textAlign = TextAlign.Center,
+          )
+          if (onRelinkVideo != null) {
+            Spacer(Modifier.height(2.dp))
+            Button(
+              onClick = onRelinkVideo,
+              shape = CircleShape,
+              colors =
+                ButtonDefaults.buttonColors(
+                  containerColor = com.example.ui.theme.StudioCoral,
+                  contentColor = Color.White,
+                ),
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("relink_video_stage_button"),
+            ) {
+              Text(
+                text = stringResource(R.string.relink_video_cta),
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+          }
+        }
+      }
+    } else {
+      playerError?.let { msg ->
+        Surface(
+          color = StudioObsidian.copy(alpha = 0.88f),
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.padding(16.dp),
+        ) {
+          Column(
+            modifier = Modifier.padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CaptionRed)
+            Text(
+              text = msg,
+              style = MaterialTheme.typography.bodyMedium,
+              color = StudioTextPrimary,
+              textAlign = TextAlign.Center,
+            )
+            if (onRelinkVideo != null) {
+              Button(
+                onClick = onRelinkVideo,
+                shape = CircleShape,
+                colors =
+                  ButtonDefaults.buttonColors(
+                    containerColor = com.example.ui.theme.StudioCoral,
+                    contentColor = Color.White,
+                  ),
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("relink_video_error_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.relink_video_cta),
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+            }
+          }
         }
       }
     }

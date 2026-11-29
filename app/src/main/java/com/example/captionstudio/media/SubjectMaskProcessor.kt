@@ -56,6 +56,8 @@ object SubjectMaskProcessor {
     val centroidY: Float,
     val boundingBox: com.example.captionstudio.domain.model.NormalizedRect?,
     val headVetoRect: com.example.captionstudio.domain.model.NormalizedRect?,
+    val foregroundCoverage: Float = coverageFraction.coerceIn(0f, 1f),
+    val backgroundPockets: List<com.example.captionstudio.domain.model.BackgroundPocket> = emptyList(),
   )
 
   private val streamSegmenter: Segmenter by lazy {
@@ -333,9 +335,17 @@ object SubjectMaskProcessor {
     }
 
     val total = (width * height).coerceAtLeast(1)
-    val coverage = fgCount.toFloat() / total.toFloat()
+    val coverage = (fgCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
     if (fgCount < (total * 0.015f).toInt() || maxX < minX || maxY < minY) {
-      return SubjectMaskMetrics(coverage, 0.5f, 0.55f, null, null)
+      return SubjectMaskMetrics(
+        coverageFraction = coverage,
+        centroidX = 0.5f,
+        centroidY = 0.55f,
+        boundingBox = null,
+        headVetoRect = null,
+        foregroundCoverage = coverage,
+        backgroundPockets = emptyList(),
+      )
     }
 
     val cx = (sumX / fgCount) / width.toFloat()
@@ -372,13 +382,245 @@ object SubjectMaskProcessor {
         null
       }
 
+    val pockets =
+      detectOpenBackgroundPockets(
+        probs = probs,
+        width = width,
+        height = height,
+        silhouetteBbox = bbox,
+        headVetoRect = headRect,
+      )
+
     return SubjectMaskMetrics(
       coverageFraction = coverage,
       centroidX = cx.coerceIn(0f, 1f),
       centroidY = cy.coerceIn(0f, 1f),
       boundingBox = bbox,
       headVetoRect = headRect,
+      foregroundCoverage = coverage,
+      backgroundPockets = pockets,
     )
+  }
+
+  /**
+   * Detects the largest open background pockets around the speaker's silhouette
+   * (`TOP_CROWN`, `UPPER_LEFT`, `UPPER_RIGHT`, `LEFT_MARGIN`, `RIGHT_MARGIN`) directly from
+   * the foreground probability mask and silhouette boundary box.
+   */
+  internal fun detectOpenBackgroundPockets(
+    probs: FloatArray,
+    width: Int,
+    height: Int,
+    silhouetteBbox: com.example.captionstudio.domain.model.NormalizedRect,
+    headVetoRect: com.example.captionstudio.domain.model.NormalizedRect?,
+  ): List<com.example.captionstudio.domain.model.BackgroundPocket> {
+    if (width <= 0 || height <= 0 || probs.size < width * height) return emptyList()
+
+    fun measureOpenFraction(rect: com.example.captionstudio.domain.model.NormalizedRect): Float {
+      val x0 = (rect.left * width).toInt().coerceIn(0, width - 1)
+      val x1 = (rect.right * width).toInt().coerceIn(x0 + 1, width)
+      val y0 = (rect.top * height).toInt().coerceIn(0, height - 1)
+      val y1 = (rect.bottom * height).toInt().coerceIn(y0 + 1, height)
+      var openCount = 0
+      var totalCount = 0
+      for (y in y0 until y1) {
+        val row = y * width
+        for (x in x0 until x1) {
+          if (probs[row + x] < 0.45f) openCount++
+          totalCount++
+        }
+      }
+      return if (totalCount > 0) openCount.toFloat() / totalCount.toFloat() else 0f
+    }
+
+    fun buildPocket(
+      region: com.example.captionstudio.domain.model.BackgroundPocketRegion,
+      left: Float,
+      top: Float,
+      right: Float,
+      bottom: Float,
+    ): com.example.captionstudio.domain.model.BackgroundPocket? {
+      val l = left.coerceIn(0f, 1f)
+      val t = top.coerceIn(0f, 1f)
+      val r = right.coerceIn(l, 1f)
+      val b = bottom.coerceIn(t, 1f)
+      val w = r - l
+      val h = b - t
+      if (w < 0.04f || h < 0.04f) return null
+      val rect = com.example.captionstudio.domain.model.NormalizedRect(l, t, r, b)
+      val open = measureOpenFraction(rect)
+      if (open < 0.35f) return null
+      return com.example.captionstudio.domain.model.BackgroundPocket(
+        region = region,
+        rect = rect,
+        openFraction = open,
+        areaFraction = w * h * open,
+      )
+    }
+
+    fun percentile(values: List<Float>, fraction: Float, fallback: Float): Float {
+      if (values.isEmpty()) return fallback
+      val sorted = values.sorted()
+      val idx = ((sorted.size - 1) * fraction).toInt().coerceIn(0, sorted.lastIndex)
+      return sorted[idx]
+    }
+
+    val pockets = mutableListOf<com.example.captionstudio.domain.model.BackgroundPocket>()
+
+    // 1. TOP_CROWN: open headroom above the speaker's crown across the central 68% horizontal span
+    val crownX0 = (0.16f * width).toInt().coerceIn(0, width - 1)
+    val crownX1 = (0.84f * width).toInt().coerceIn(crownX0 + 1, width)
+    val crownScanStart = (0.05f * height).toInt().coerceIn(0, height - 1)
+    val crownScanEnd = (0.58f * height).toInt().coerceIn(crownScanStart, height - 1)
+    var crownBottomY = silhouetteBbox.top.coerceIn(0.05f, 0.56f)
+    for (y in crownScanStart..crownScanEnd) {
+      val row = y * width
+      var fgInRow = 0
+      val span = (crownX1 - crownX0).coerceAtLeast(1)
+      for (x in crownX0 until crownX1) {
+        if (probs[row + x] >= 0.55f) fgInRow++
+      }
+      if (fgInRow.toFloat() / span.toFloat() >= 0.10f) {
+        crownBottomY = (y.toFloat() / height.toFloat()).coerceIn(0.05f, 0.56f)
+        break
+      }
+    }
+    buildPocket(
+      region = com.example.captionstudio.domain.model.BackgroundPocketRegion.TOP_CROWN,
+      left = 0.06f,
+      top = 0.05f,
+      right = 0.94f,
+      bottom = crownBottomY,
+    )?.let(pockets::add)
+
+    // Measure left/right head silhouette contours across the upper head band
+    val headBandTopPx = (max(0.05f, silhouetteBbox.top) * height).toInt().coerceIn(0, height - 1)
+    val headBandBottomPx =
+      (min(0.55f, silhouetteBbox.top + 0.36f) * height).toInt().coerceIn(headBandTopPx, height - 1)
+    val headLeftEdges = mutableListOf<Float>()
+    val headRightEdges = mutableListOf<Float>()
+    for (y in headBandTopPx..headBandBottomPx) {
+      val row = y * width
+      var rowFirst = -1
+      var rowLast = -1
+      for (x in 0 until width) {
+        if (probs[row + x] >= 0.55f) {
+          if (rowFirst < 0) rowFirst = x
+          rowLast = x
+        }
+      }
+      if (rowFirst >= 0) {
+        headLeftEdges.add(rowFirst.toFloat() / width.toFloat())
+        headRightEdges.add((rowLast + 1).toFloat() / width.toFloat())
+      }
+    }
+
+    // 2. UPPER_LEFT: open background pocket to the left of the speaker's head & above left shoulder
+    val upperLeftRightX =
+      percentile(
+        headLeftEdges,
+        0.25f,
+        headVetoRect?.left ?: silhouetteBbox.left,
+      ).coerceIn(0.05f, 0.72f)
+    if (upperLeftRightX > 0.09f) {
+      val stripX0 = (0.05f * width).toInt().coerceIn(0, width - 1)
+      val stripX1 = (upperLeftRightX * width).toInt().coerceIn(stripX0 + 1, width)
+      val shoulderStart = (0.14f * height).toInt().coerceIn(0, height - 1)
+      val shoulderEnd = (0.62f * height).toInt().coerceIn(shoulderStart, height - 1)
+      var upperLeftBottomY = 0.52f
+      for (y in shoulderStart..shoulderEnd) {
+        val row = y * width
+        var fgInStrip = 0
+        val span = (stripX1 - stripX0).coerceAtLeast(1)
+        for (x in stripX0 until stripX1) {
+          if (probs[row + x] >= 0.55f) fgInStrip++
+        }
+        if (fgInStrip.toFloat() / span.toFloat() >= 0.30f) {
+          upperLeftBottomY = (y.toFloat() / height.toFloat()).coerceIn(0.14f, 0.62f)
+          break
+        }
+      }
+      buildPocket(
+        region = com.example.captionstudio.domain.model.BackgroundPocketRegion.UPPER_LEFT,
+        left = 0.05f,
+        top = 0.05f,
+        right = upperLeftRightX,
+        bottom = upperLeftBottomY,
+      )?.let(pockets::add)
+    }
+
+    // 3. UPPER_RIGHT: open background pocket to the right of the speaker's head & above right shoulder
+    val upperRightLeftX =
+      percentile(
+        headRightEdges,
+        0.75f,
+        headVetoRect?.right ?: silhouetteBbox.right,
+      ).coerceIn(0.28f, 0.95f)
+    if (0.95f - upperRightLeftX > 0.04f) {
+      val stripX0 = (upperRightLeftX * width).toInt().coerceIn(0, width - 1)
+      val stripX1 = (0.95f * width).toInt().coerceIn(stripX0 + 1, width)
+      val shoulderStart = (0.14f * height).toInt().coerceIn(0, height - 1)
+      val shoulderEnd = (0.62f * height).toInt().coerceIn(shoulderStart, height - 1)
+      var upperRightBottomY = 0.52f
+      for (y in shoulderStart..shoulderEnd) {
+        val row = y * width
+        var fgInStrip = 0
+        val span = (stripX1 - stripX0).coerceAtLeast(1)
+        for (x in stripX0 until stripX1) {
+          if (probs[row + x] >= 0.55f) fgInStrip++
+        }
+        if (fgInStrip.toFloat() / span.toFloat() >= 0.30f) {
+          upperRightBottomY = (y.toFloat() / height.toFloat()).coerceIn(0.14f, 0.62f)
+          break
+        }
+      }
+      buildPocket(
+        region = com.example.captionstudio.domain.model.BackgroundPocketRegion.UPPER_RIGHT,
+        left = upperRightLeftX,
+        top = 0.05f,
+        right = 0.95f,
+        bottom = upperRightBottomY,
+      )?.let(pockets::add)
+    }
+
+    // 4 & 5. LEFT_MARGIN and RIGHT_MARGIN across mid-frame torso/head vertical band (16%..78%)
+    val midStartPx = (0.16f * height).toInt().coerceIn(0, height - 1)
+    val midEndPx = (0.78f * height).toInt().coerceIn(midStartPx, height - 1)
+    val midLeftEdges = mutableListOf<Float>()
+    val midRightEdges = mutableListOf<Float>()
+    for (y in midStartPx..midEndPx) {
+      val row = y * width
+      var rowFirst = -1
+      var rowLast = -1
+      for (x in 0 until width) {
+        if (probs[row + x] >= 0.55f) {
+          if (rowFirst < 0) rowFirst = x
+          rowLast = x
+        }
+      }
+      midLeftEdges.add(if (rowFirst >= 0) rowFirst.toFloat() / width.toFloat() else 0.50f)
+      midRightEdges.add(if (rowLast >= 0) (rowLast + 1).toFloat() / width.toFloat() else 0.50f)
+    }
+
+    val leftMarginRightX = percentile(midLeftEdges, 0.25f, silhouetteBbox.left).coerceIn(0.04f, 0.55f)
+    buildPocket(
+      region = com.example.captionstudio.domain.model.BackgroundPocketRegion.LEFT_MARGIN,
+      left = 0.04f,
+      top = 0.16f,
+      right = leftMarginRightX,
+      bottom = 0.78f,
+    )?.let(pockets::add)
+
+    val rightMarginLeftX = percentile(midRightEdges, 0.75f, silhouetteBbox.right).coerceIn(0.45f, 0.96f)
+    buildPocket(
+      region = com.example.captionstudio.domain.model.BackgroundPocketRegion.RIGHT_MARGIN,
+      left = rightMarginLeftX,
+      top = 0.16f,
+      right = 0.96f,
+      bottom = 0.78f,
+    )?.let(pockets::add)
+
+    return pockets.sortedByDescending { it.areaFraction }
   }
 
   fun estimateSubjectCoverage(frameBitmap: Bitmap): Float = analyzeSubjectMetrics(frameBitmap).coverageFraction

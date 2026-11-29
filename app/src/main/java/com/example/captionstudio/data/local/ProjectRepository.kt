@@ -1,5 +1,10 @@
 package com.example.captionstudio.data.local
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
 import com.example.captionstudio.domain.model.AnimationDefaults
 import com.example.captionstudio.domain.model.AnimationEasingType
 import com.example.captionstudio.domain.model.AspectRatioOption
@@ -31,9 +36,14 @@ import com.example.captionstudio.domain.model.VectorFlourish
 import com.example.captionstudio.domain.model.VideoAnalysisReport
 import com.example.captionstudio.domain.model.VideoMetadata
 import com.example.captionstudio.domain.model.WordTiming
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -43,7 +53,10 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 
-class ProjectRepository(private val projectDao: ProjectDao) {
+class ProjectRepository(
+  private val projectDao: ProjectDao,
+  private val appContext: Context? = null,
+) {
 
   val allProjects: Flow<List<CaptionProject>> =
     projectDao.observeAllProjects().map { entities -> entities.map { decodeProjectSafely(it) } }
@@ -82,12 +95,14 @@ class ProjectRepository(private val projectDao: ProjectDao) {
     initialWordTimings: List<WordTiming> = emptyList(),
     initialCompositions: List<CaptionComposition> = emptyList(),
     analysisReport: VideoAnalysisReport = VideoAnalysisReport(),
+    projectId: String = UUID.randomUUID().toString(),
+    isDraft: Boolean = true,
   ): CaptionProject {
     val now = System.currentTimeMillis()
     val project =
       sanitizeProject(
         CaptionProject(
-          id = UUID.randomUUID().toString(),
+          id = projectId.ifBlank { UUID.randomUUID().toString() },
           title = title.ifBlank { "Untitled Studio Project" },
           videoUriString = videoUriString,
           metadata = metadata,
@@ -101,10 +116,27 @@ class ProjectRepository(private val projectDao: ProjectDao) {
           exportPreferences = ExportPreferences(),
           createdAtMs = now,
           updatedAtMs = now,
+          isDraft = isDraft,
         )
       )
     projectDao.upsertProject(encodeProjectToEntity(project))
     return project
+  }
+
+  /**
+   * Copies an imported video URI into app-private draft storage (`filesDir/drafts/{projectId}/source.mp4`)
+   * on [Dispatchers.IO] so temporary Android Photo Picker URI grants never expire across restarts.
+   * Falls back safely to `takePersistableUriPermission` if copying is skipped due to low disk space.
+   */
+  suspend fun persistDraftVideo(projectId: String, sourceUri: Uri): String {
+    val ctx = appContext ?: return sourceUri.toString()
+    return withContext(Dispatchers.IO) {
+      copyUriToDraftStorage(
+        context = ctx,
+        projectId = projectId,
+        sourceUri = sourceUri,
+      )
+    }
   }
 
   suspend fun renameProject(projectId: String, newTitle: String) {
@@ -114,8 +146,22 @@ class ProjectRepository(private val projectDao: ProjectDao) {
     }
   }
 
+  suspend fun markProjectExported(projectId: String) {
+    projectDao.updateDraftStatus(
+      projectId = projectId,
+      isDraft = false,
+      updatedAtMs = System.currentTimeMillis(),
+    )
+  }
+
   suspend fun deleteProject(projectId: String) {
     projectDao.deleteProjectById(projectId)
+    val ctx = appContext
+    if (ctx != null) {
+      withContext(Dispatchers.IO) {
+        deleteDraftDirectory(ctx, projectId)
+      }
+    }
   }
 
   companion object {
@@ -136,6 +182,183 @@ class ProjectRepository(private val projectDao: ProjectDao) {
         SafeRegion.UPPER_RIGHT,
       )
 
+    private const val DRAFTS_FOLDER_NAME = "drafts"
+    private const val DRAFT_VIDEO_FILENAME = "source.mp4"
+    private const val LOW_DISK_SAFETY_MARGIN_BYTES = 32L * 1024L * 1024L
+    private const val COPY_BUFFER_BYTES = 64 * 1024
+
+    fun draftDirectory(context: Context, projectId: String): File {
+      val safeId = projectId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "draft" }
+      return File(File(context.filesDir, DRAFTS_FOLDER_NAME), safeId)
+    }
+
+    fun draftVideoFile(context: Context, projectId: String): File =
+      File(draftDirectory(context, projectId), DRAFT_VIDEO_FILENAME)
+
+    fun deleteDraftDirectory(context: Context, projectId: String): Boolean {
+      return runCatching {
+        val dir = draftDirectory(context, projectId)
+        if (dir.exists()) dir.deleteRecursively() else true
+      }.getOrDefault(false)
+    }
+
+    /**
+     * Copies [sourceUri] into `filesDir/drafts/{projectId}/source.mp4` atomically.
+     * If available disk space is insufficient (or copying fails), attempts to take a persistable
+     * URI read permission as a safety fallback and returns the original URI string.
+     */
+    internal fun copyUriToDraftStorage(
+      context: Context,
+      projectId: String,
+      sourceUri: Uri,
+      availableBytesProvider: (File) -> Long = { dir ->
+        runCatching {
+          val target = if (dir.exists()) dir else context.filesDir
+          val statFsBytes = StatFs(target.absolutePath).availableBytes
+          if (statFsBytes > 0L) statFsBytes else target.usableSpace
+        }.getOrDefault(Long.MAX_VALUE)
+      },
+    ): String {
+      if (sourceUri == Uri.EMPTY || sourceUri.toString().isBlank()) return ""
+
+      val targetDir = draftDirectory(context, projectId)
+      val targetFile = File(targetDir, DRAFT_VIDEO_FILENAME)
+
+      // Already pointing at this project's persistent draft file
+      if (sourceUri.scheme == "file" && sourceUri.path != null) {
+        val existingSource = File(sourceUri.path!!)
+        if (runCatching { existingSource.canonicalPath == targetFile.canonicalPath }.getOrDefault(false) &&
+          targetFile.exists() && targetFile.length() > 0L
+        ) {
+          return Uri.fromFile(targetFile).toString()
+        }
+      }
+
+      val sourceSizeBytes = queryUriSizeBytes(context, sourceUri)
+      val availableBytes = availableBytesProvider(context.filesDir)
+      val requiredBytes =
+        if (sourceSizeBytes > 0L) sourceSizeBytes + LOW_DISK_SAFETY_MARGIN_BYTES
+        else LOW_DISK_SAFETY_MARGIN_BYTES
+
+      if (availableBytes < requiredBytes) {
+        tryTakePersistableReadPermission(context, sourceUri)
+        return sourceUri.toString()
+      }
+
+      var tempFile: File? = null
+      try {
+        if (!targetDir.exists()) {
+          targetDir.mkdirs()
+        }
+        val tmp = File(targetDir, "$DRAFT_VIDEO_FILENAME.tmp")
+        tempFile = tmp
+        if (tmp.exists()) tmp.delete()
+
+        val inputStream =
+          if (sourceUri.scheme == "file" && !sourceUri.path.isNullOrBlank()) {
+            FileInputStream(File(sourceUri.path!!))
+          } else {
+            context.contentResolver.openInputStream(sourceUri)
+          }
+
+        if (inputStream == null) {
+          tryTakePersistableReadPermission(context, sourceUri)
+          return sourceUri.toString()
+        }
+
+        var copiedBytes = 0L
+        inputStream.use { input ->
+          FileOutputStream(tmp).use { output ->
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            while (true) {
+              val read = input.read(buffer)
+              if (read <= 0) break
+              output.write(buffer, 0, read)
+              copiedBytes += read
+            }
+            output.flush()
+          }
+        }
+
+        if (copiedBytes <= 0L) {
+          tmp.delete()
+          tryTakePersistableReadPermission(context, sourceUri)
+          return sourceUri.toString()
+        }
+
+        if (targetFile.exists()) {
+          targetFile.delete()
+        }
+        val renamed = tmp.renameTo(targetFile)
+        if (!renamed) {
+          // Fallback move if renameTo fails on some filesystems
+          tmp.copyTo(targetFile, overwrite = true)
+          tmp.delete()
+        }
+        return Uri.fromFile(targetFile).toString()
+      } catch (_: Throwable) {
+        runCatching { tempFile?.delete() }
+        tryTakePersistableReadPermission(context, sourceUri)
+        return sourceUri.toString()
+      }
+    }
+
+    private fun queryUriSizeBytes(context: Context, uri: Uri): Long {
+      if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+        return runCatching { File(uri.path!!).length() }.getOrDefault(-1L)
+      }
+      val queried =
+        runCatching {
+          context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+              if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+            }
+        }.getOrNull() ?: -1L
+      if (queried > 0L) return queried
+      return runCatching {
+        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+      }.getOrDefault(-1L)
+    }
+
+    internal fun tryTakePersistableReadPermission(context: Context, uri: Uri) {
+      if (uri.scheme != "content") return
+      try {
+        context.contentResolver.takePersistableUriPermission(
+          uri,
+          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+      } catch (_: Throwable) {
+        // Ignore if URI provider does not support persistable permissions (e.g. Photo Picker)
+      }
+    }
+
+    /**
+     * Returns `true` when [videoUriString] is non-blank (i.e., not a script-only project)
+     * AND the underlying file or content URI cannot be opened for reading.
+     */
+    fun isVideoSourceMissing(context: Context, videoUriString: String): Boolean {
+      if (videoUriString.isBlank()) return false
+      val uri = runCatching { Uri.parse(videoUriString) }.getOrNull() ?: return true
+      if (uri.scheme == "file") {
+        val path = uri.path ?: return true
+        val file = File(path)
+        return !file.exists() || !file.canRead() || file.length() <= 0L
+      }
+      return try {
+        val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+        if (afd != null) {
+          afd.use { descriptor ->
+            descriptor.length == 0L
+          }
+        } else {
+          context.contentResolver.openInputStream(uri)?.use { false } ?: true
+        }
+      } catch (_: Throwable) {
+        true
+      }
+    }
+
     internal fun encodeProjectToEntity(project: CaptionProject): ProjectEntity {
       val clean = sanitizeProject(project)
       return ProjectEntity(
@@ -153,6 +376,7 @@ class ProjectRepository(private val projectDao: ProjectDao) {
         exportPreferencesJson = json.encodeToString(clean.exportPreferences),
         createdAtMs = clean.createdAtMs,
         updatedAtMs = clean.updatedAtMs,
+        isDraft = clean.isDraft,
       )
     }
 
@@ -187,6 +411,7 @@ class ProjectRepository(private val projectDao: ProjectDao) {
           exportPreferences = exportPreferences,
           createdAtMs = entity.createdAtMs,
           updatedAtMs = entity.updatedAtMs,
+          isDraft = entity.isDraft,
         )
       return sanitizeProject(rawProject)
     }
@@ -344,6 +569,9 @@ class ProjectRepository(private val projectDao: ProjectDao) {
         summary = safeNonNull(report.summary, "Local heuristic layout ready"),
         subjectCoverageFraction =
           if (report.subjectCoverageFraction.isFinite()) report.subjectCoverageFraction.coerceIn(0f, 1f) else 0f,
+        foregroundCoverage =
+          if (report.foregroundCoverage.isFinite()) report.foregroundCoverage.coerceIn(0f, 1f) else 0f,
+        backgroundPockets = safeList(report.backgroundPockets),
         shotAnalyses = safeShots,
         faceAnchorSamples = safeList(report.faceAnchorSamples),
         beatTimestampsMs = safeList(report.beatTimestampsMs),
@@ -358,6 +586,9 @@ class ProjectRepository(private val projectDao: ProjectDao) {
         @Suppress("USELESS_ELVIS")
         (shot.zoneMetrics ?: emptyMap())
       return shot.copy(
+        foregroundCoverage =
+          if (shot.foregroundCoverage.isFinite()) shot.foregroundCoverage.coerceIn(0f, 1f) else 0f,
+        backgroundPockets = safeList(shot.backgroundPockets),
         zoneMetrics = safeMetrics,
         preferredZone = safeNonNull(shot.preferredZone, SafeRegion.LOWER_CENTER),
       )
