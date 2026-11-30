@@ -63,11 +63,13 @@ object CompositionValidator {
 
   const val ITALIC_SERIF_OPTICAL_SCALE_BOOST = 1.08f
   const val TWO_LINE_MAX_WIDTH_VARIANCE = 0.20f
-  const val BEHIND_SUBJECT_MIN_FONT_SP = 24f
-  const val BEHIND_SUBJECT_POCKET_WIDTH_FACTOR = 0.88f
-  const val BEHIND_SUBJECT_POCKET_HEIGHT_FACTOR = 0.75f
+  const val BEHIND_SUBJECT_MIN_FONT_SP = 26f
+  const val BEHIND_SUBJECT_MAX_FONT_SP = 54f
+  const val BEHIND_SUBJECT_POCKET_WIDTH_FACTOR = 0.90f
+  const val BEHIND_SUBJECT_POCKET_HEIGHT_FACTOR = 0.78f
   const val SAFE_SCREEN_MARGIN_FRACTION = 0.06f
-  const val ZOOMED_IN_COVERAGE_THRESHOLD = 0.58f
+  const val ZOOMED_IN_COVERAGE_THRESHOLD = 0.42f
+  const val CAPTION_ZONE_OCCLUSION_THRESHOLD = 0.36f
   const val EXTREME_CLOSEUP_COVERAGE_THRESHOLD = 0.84f
 
   /**
@@ -104,6 +106,8 @@ object CompositionValidator {
       val shot = analysisReport?.let { findShotForTime(midMs, it) }
       val foregroundCoverage =
         shot?.effectiveForegroundCoverage ?: analysisReport?.effectiveForegroundCoverage ?: 0f
+      val captionZoneCoverage =
+        shot?.captionZoneMaskCoverage ?: analysisReport?.captionZoneMaskCoverage ?: 0f
 
       val forceForegroundFallback =
         comp.hasBehindSubjectElements() && foregroundCoverage > EXTREME_CLOSEUP_COVERAGE_THRESHOLD
@@ -115,6 +119,7 @@ object CompositionValidator {
             shot = shot,
             analysisReport = analysisReport,
             foregroundCoverage = foregroundCoverage,
+            captionZoneMaskCoverage = captionZoneCoverage,
           )
         } else {
           null
@@ -162,9 +167,9 @@ object CompositionValidator {
 
   /**
    * Computes a visibility-driven behind-subject font size dynamically from the open background
-   * pocket dimensions (`pocketWidth * 0.88f` and `pocketHeight * 0.75f`) rather than full-screen
-   * width, clamped within a readable floor ([BEHIND_SUBJECT_MIN_FONT_SP] = 24sp) and safe screen
-   * margins around ([anchorXFraction], [anchorYFraction]).
+   * pocket dimensions (`pocketWidth * 0.90f` and `pocketHeight * 0.78f`) rather than full-screen
+   * width, clamped within `[26sp, 54sp]` (`[BEHIND_SUBJECT_MIN_FONT_SP]..[BEHIND_SUBJECT_MAX_FONT_SP]`)
+   * and safe screen margins around ([anchorXFraction], [anchorYFraction]).
    */
   fun calculateVisibilityDrivenBehindSubjectFontSp(
     context: Context?,
@@ -174,7 +179,7 @@ object CompositionValidator {
     videoHeightPx: Int = 1920,
     anchorXFraction: Float = 0.50f,
     anchorYFraction: Float = 0.24f,
-    maxFontSp: Float = 68f,
+    maxFontSp: Float = BEHIND_SUBJECT_MAX_FONT_SP,
     minFontSp: Float = BEHIND_SUBJECT_MIN_FONT_SP,
   ): Float {
     val safeW = videoWidthPx.coerceAtLeast(360)
@@ -349,6 +354,7 @@ object CompositionValidator {
     shot: ShotVisualAnalysis?,
     analysisReport: VideoAnalysisReport,
     foregroundCoverage: Float,
+    captionZoneMaskCoverage: Float,
   ): BackgroundPocket? {
     val pockets =
       shot?.backgroundPockets?.ifEmpty { analysisReport.backgroundPockets }
@@ -374,8 +380,11 @@ object CompositionValidator {
       if (exact != null) return exact
     }
 
-    // On zoomed-in shots (> 0.58), fall back to the widest open hero pocket
-    if (foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD) {
+    // On zoomed-in or caption-zone-occluded shots (> 0.42 foreground OR > 0.36 center caption occlusion),
+    // fall back to the largest open hero pocket around head/shoulders.
+    if (foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD ||
+      captionZoneMaskCoverage > CAPTION_ZONE_OCCLUSION_THRESHOLD
+    ) {
       val heroRegions =
         setOf(
           BackgroundPocketRegion.TOP_CROWN,
@@ -384,7 +393,9 @@ object CompositionValidator {
         )
       return pockets
         .filter { it.region in heroRegions && it.widthFraction >= 0.14f && it.heightFraction >= 0.08f }
-        .maxByOrNull { it.widthFraction * it.openFraction }
+        .maxWithOrNull(
+          compareBy<BackgroundPocket> { it.areaFraction }.thenBy { it.widthFraction * it.openFraction }
+        )
         ?: pockets.firstOrNull { it.widthFraction >= 0.14f && it.heightFraction >= 0.08f }
     }
     return null
@@ -457,7 +468,13 @@ object CompositionValidator {
           el.hierarchyLevel == HierarchyLevel.DOMINANT -> 26f
           else -> 14f
         }
-      val maxSize = if (el.hierarchyLevel == HierarchyLevel.DOMINANT) 68f else 42f
+      val maxSize =
+        when {
+          isElementBehind && el.hierarchyLevel == HierarchyLevel.DOMINANT -> BEHIND_SUBJECT_MAX_FONT_SP
+          isElementBehind -> min(42f, BEHIND_SUBJECT_MAX_FONT_SP)
+          el.hierarchyLevel == HierarchyLevel.DOMINANT -> 68f
+          else -> 42f
+        }
       var clampedSp = el.fontSizeSp.coerceIn(minSize, maxSize)
       val safeColor = normalizeHex(el.colorHex)
 

@@ -244,6 +244,7 @@ object VideoAnalysisService {
     val subjectCentroidY: Float,
     val subjectCoverage: Float,
     val foregroundCoverage: Float,
+    val captionZoneMaskCoverage: Float,
     val silhouetteBoundingBox: NormalizedRect?,
     val backgroundPockets: List<BackgroundPocket>,
     val isSplitScreen: Boolean,
@@ -467,6 +468,7 @@ object VideoAnalysisService {
                 subjectCentroidY = subjectMetrics.centroidY,
                 subjectCoverage = subjectMetrics.coverageFraction,
                 foregroundCoverage = subjectMetrics.foregroundCoverage,
+                captionZoneMaskCoverage = subjectMetrics.captionZoneMaskCoverage,
                 silhouetteBoundingBox = subjectMetrics.boundingBox,
                 backgroundPockets = subjectMetrics.backgroundPockets,
                 isSplitScreen = isSplitFrame,
@@ -534,6 +536,7 @@ object VideoAnalysisService {
 
           val avgCoverage = samples.map { it.subjectCoverage }.average().toFloat().coerceIn(0f, 1f)
           val avgForegroundCoverage = samples.map { it.foregroundCoverage }.average().toFloat().coerceIn(0f, 1f)
+          val avgCaptionZoneCoverage = samples.map { it.captionZoneMaskCoverage }.average().toFloat().coerceIn(0f, 1f)
           val avgCx = samples.map { it.subjectCentroidX }.average().toFloat()
           val avgCy = samples.map { it.subjectCentroidY }.average().toFloat()
           val shotSplit = samples.count { it.isSplitScreen } >= max(1, (samples.size + 1) / 2)
@@ -572,6 +575,7 @@ object VideoAnalysisService {
             subjectCentroidY = avgCy,
             subjectCoverage = avgCoverage,
             foregroundCoverage = avgForegroundCoverage,
+            captionZoneMaskCoverage = avgCaptionZoneCoverage,
             silhouetteBoundingBox = shotSilhouetteBbox,
             backgroundPockets = shotBackgroundPockets,
             isSplitScreen = shotSplit,
@@ -582,6 +586,7 @@ object VideoAnalysisService {
 
       val avgSubjectCoverage = frameSamples.map { it.subjectCoverage }.average().toFloat().coerceIn(0f, 1f)
       val avgForegroundCoverage = frameSamples.map { it.foregroundCoverage }.average().toFloat().coerceIn(0f, 1f)
+      val avgCaptionZoneCoverage = frameSamples.map { it.captionZoneMaskCoverage }.average().toFloat().coerceIn(0f, 1f)
       val globalSilhouetteBbox = averageNormalizedRects(shotAnalyses.mapNotNull { it.silhouetteBoundingBox })
       val globalBackgroundPockets = aggregateBackgroundPockets(shotAnalyses.map { it.backgroundPockets })
       val isSplitDetected = splitSeamHits >= 2
@@ -606,7 +611,7 @@ object VideoAnalysisService {
           }
           if (avgForegroundCoverage > 0.84f) {
             append(" • Close-up ${(avgForegroundCoverage * 100).toInt()}% (foreground guard)")
-          } else if (avgForegroundCoverage > 0.58f) {
+          } else if (avgForegroundCoverage > 0.42f || avgCaptionZoneCoverage > 0.36f) {
             val topPocket = globalBackgroundPockets.firstOrNull()?.region?.label
             append(" • Close-up ${(avgForegroundCoverage * 100).toInt()}%")
             if (topPocket != null) append(" ($topPocket)")
@@ -628,6 +633,7 @@ object VideoAnalysisService {
         analyzedWithGemini = false,
         subjectCoverageFraction = avgSubjectCoverage,
         foregroundCoverage = avgForegroundCoverage,
+        captionZoneMaskCoverage = avgCaptionZoneCoverage,
         silhouetteBoundingBox = globalSilhouetteBbox,
         backgroundPockets = globalBackgroundPockets,
         isSplitScreenDetected = isSplitDetected,

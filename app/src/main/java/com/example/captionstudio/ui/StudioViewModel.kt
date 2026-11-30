@@ -900,6 +900,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             compositions = sanitized.compositions,
             videoWidthPx = sanitized.metadata.effectiveWidth.coerceAtLeast(360),
             videoHeightPx = sanitized.metadata.effectiveHeight.coerceAtLeast(360),
+            analysisReport = sanitized.analysisReport,
           )
         } else {
           emptyList()
@@ -1360,7 +1361,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
       return
     }
     var enabledResult = false
-    val updated =
+    var switchedToForegroundDueToExtremeCloseup = false
+    val videoW = project.metadata.effectiveWidth.coerceAtLeast(360)
+    val videoH = project.metadata.effectiveHeight.coerceAtLeast(360)
+    val rawUpdated =
       project.compositions.map { comp ->
         if (comp.id != compId) {
           comp
@@ -1377,17 +1381,47 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 el
               }
             }
-          comp.copy(
-            depthLayer = nextLayer,
-            backgroundMaskEnabled = nextEnable,
-            elements = updatedEls,
-          )
+          val toggled =
+            comp.copy(
+              depthLayer = nextLayer,
+              backgroundMaskEnabled = nextEnable,
+              elements = updatedEls,
+            )
+          if (nextEnable) {
+            val smartPlaced =
+              LocalCompositionEngine.applySmartBehindSubjectLayout(
+                comp = toggled,
+                analysisReport = project.analysisReport,
+                context = getApplication(),
+                videoWidthPx = videoW,
+                videoHeightPx = videoH,
+                preserveCustomRegion = false,
+              )
+            if (!smartPlaced.hasBehindSubjectElements()) {
+              switchedToForegroundDueToExtremeCloseup = true
+            }
+            smartPlaced
+          } else {
+            toggled
+          }
         }
       }
-    commitMutation(project.copy(compositions = updated))
+    val validated =
+      CompositionValidator.validateAndRepair(
+        context = getApplication(),
+        compositions = rawUpdated,
+        videoWidthPx = videoW,
+        videoHeightPx = videoH,
+        analysisReport = project.analysisReport,
+      )
+    commitMutation(project.copy(compositions = validated))
     _statusBanner.value =
-      if (enabledResult) "Behind-subject depth ON for active caption."
-      else "Behind-subject depth OFF."
+      when {
+        switchedToForegroundDueToExtremeCloseup ->
+          "Extreme close-up detected — kept caption in front with contrast backing."
+        enabledResult -> "Behind-subject depth ON with smart pocket placement."
+        else -> "Behind-subject depth OFF."
+      }
   }
 
   fun splitComposition(compId: String) {
@@ -1645,23 +1679,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             else comp.depthLayer
           val nextSpatialMode = patch.spatialMode ?: comp.spatialMode
 
-          if (patch.safeRegion != null) {
-            comp.copy(
-              region = patch.safeRegion,
-              anchorXFraction = patch.safeRegion.defaultAnchorX,
-              anchorYFraction = patch.safeRegion.defaultAnchorY,
-              backgroundMaskEnabled = nextBgMask,
-              depthLayer = nextCompDepth,
-              spatialMode = nextSpatialMode,
-              elements = newElements,
+          val patchedComp =
+            if (patch.safeRegion != null) {
+              comp.copy(
+                region = patch.safeRegion,
+                anchorXFraction = patch.safeRegion.defaultAnchorX,
+                anchorYFraction = patch.safeRegion.defaultAnchorY,
+                backgroundMaskEnabled = nextBgMask,
+                depthLayer = nextCompDepth,
+                spatialMode = nextSpatialMode,
+                elements = newElements,
+              )
+            } else {
+              comp.copy(
+                backgroundMaskEnabled = nextBgMask,
+                depthLayer = nextCompDepth,
+                spatialMode = nextSpatialMode,
+                elements = newElements,
+              )
+            }
+          if (patch.depthLayer == DepthLayer.BEHIND_SUBJECT && patch.safeRegion == null) {
+            LocalCompositionEngine.applySmartBehindSubjectLayout(
+              comp = patchedComp,
+              analysisReport = project.analysisReport,
+              context = getApplication(),
+              videoWidthPx = project.metadata.effectiveWidth.coerceAtLeast(360),
+              videoHeightPx = project.metadata.effectiveHeight.coerceAtLeast(360),
+              preserveCustomRegion = false,
             )
           } else {
-            comp.copy(
-              backgroundMaskEnabled = nextBgMask,
-              depthLayer = nextCompDepth,
-              spatialMode = nextSpatialMode,
-              elements = newElements,
-            )
+            patchedComp
           }
         }
       }
@@ -1808,19 +1855,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
   fun applyPreset(presetId: String) {
     val project = _activeProject.value ?: return
     val preset = PresetCatalog.findById(presetId)
+    val videoW = project.metadata.effectiveWidth.coerceAtLeast(360)
+    val videoH = project.metadata.effectiveHeight.coerceAtLeast(360)
     val restyled =
       PresetCatalog.applyPresetToCompositions(
         preset = preset,
         compositions = project.compositions,
         analysisReport = project.analysisReport,
         fontOverrides = project.fontOverrides,
-      )
+      ).map { comp ->
+        if (comp.hasBehindSubjectElements()) {
+          LocalCompositionEngine.applySmartBehindSubjectLayout(
+            comp = comp,
+            analysisReport = project.analysisReport,
+            context = getApplication(),
+            videoWidthPx = videoW,
+            videoHeightPx = videoH,
+            preserveCustomRegion = false,
+          )
+        } else {
+          comp
+        }
+      }
     val validated =
       CompositionValidator.validateAndRepair(
         context = getApplication(),
         compositions = restyled,
-        videoWidthPx = project.metadata.effectiveWidth,
-        videoHeightPx = project.metadata.effectiveHeight,
+        videoWidthPx = videoW,
+        videoHeightPx = videoH,
         analysisReport = project.analysisReport,
       )
     commitMutation(project.copy(presetId = preset.id, compositions = validated))
@@ -2307,15 +2369,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
               } else el
             }
-          comp.copy(
-            originalText = replacedWordMappings.joinToString(" ") { it.word }.ifBlank {
-              replacedElements.joinToString(" ") { it.text }
-            },
-            wordMappings = replacedWordMappings,
-            elements = replacedElements,
-            depthLayer = if (behindSubject) DepthLayer.BEHIND_SUBJECT else comp.depthLayer,
-            backgroundMaskEnabled = if (behindSubject) true else comp.backgroundMaskEnabled,
-          )
+          val updatedComp =
+            comp.copy(
+              originalText = replacedWordMappings.joinToString(" ") { it.word }.ifBlank {
+                replacedElements.joinToString(" ") { it.text }
+              },
+              wordMappings = replacedWordMappings,
+              elements = replacedElements,
+              depthLayer = if (behindSubject) DepthLayer.BEHIND_SUBJECT else comp.depthLayer,
+              backgroundMaskEnabled = if (behindSubject) true else comp.backgroundMaskEnabled,
+            )
+          if (behindSubject) {
+            LocalCompositionEngine.applySmartBehindSubjectLayout(
+              comp = updatedComp,
+              analysisReport = project.analysisReport,
+              context = getApplication(),
+              videoWidthPx = project.metadata.effectiveWidth.coerceAtLeast(360),
+              videoHeightPx = project.metadata.effectiveHeight.coerceAtLeast(360),
+              preserveCustomRegion = false,
+            )
+          } else {
+            updatedComp
+          }
         }
       }
 

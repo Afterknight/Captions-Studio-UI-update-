@@ -498,23 +498,33 @@ object PresetCatalog {
             fontOverrides = fontOverrides,
           )
         val hasBehind = rebuiltElements.any { it.depthLayer == com.example.captionstudio.domain.model.DepthLayer.BEHIND_SUBJECT }
-        return@mapIndexed comp.copy(
-          region = effectiveRegion,
-          anchorXFraction = if (preserveCoords) comp.anchorXFraction else fallbackRegion.defaultAnchorX,
-          anchorYFraction = if (preserveCoords) comp.anchorYFraction else fallbackRegion.defaultAnchorY,
-          entryAnimation = preset.defaultEntryAnim,
-          exitAnimation = preset.defaultExitAnim,
-          easing = preset.defaultEasing,
-          entryDurationMs = preset.entryDurationMs,
-          exitDurationMs = preset.exitDurationMs,
-          depthLayer =
-            if (hasBehind || preset.preferBehindSubject) com.example.captionstudio.domain.model.DepthLayer.BEHIND_SUBJECT
-            else com.example.captionstudio.domain.model.DepthLayer.IN_FRONT,
-          styleVariant = com.example.captionstudio.domain.model.CompositionStyleVariant.HERO_STACK,
-          spatialMode = preset.defaultSpatialMode,
-          backgroundMaskEnabled = hasBehind || preset.preferBehindSubject,
-          elements = rebuiltElements,
-        )
+        val expandedComp =
+          comp.copy(
+            region = effectiveRegion,
+            anchorXFraction = if (preserveCoords) comp.anchorXFraction else fallbackRegion.defaultAnchorX,
+            anchorYFraction = if (preserveCoords) comp.anchorYFraction else fallbackRegion.defaultAnchorY,
+            entryAnimation = preset.defaultEntryAnim,
+            exitAnimation = preset.defaultExitAnim,
+            easing = preset.defaultEasing,
+            entryDurationMs = preset.entryDurationMs,
+            exitDurationMs = preset.exitDurationMs,
+            depthLayer =
+              if (hasBehind || preset.preferBehindSubject) com.example.captionstudio.domain.model.DepthLayer.BEHIND_SUBJECT
+              else com.example.captionstudio.domain.model.DepthLayer.IN_FRONT,
+            styleVariant = com.example.captionstudio.domain.model.CompositionStyleVariant.HERO_STACK,
+            spatialMode = preset.defaultSpatialMode,
+            backgroundMaskEnabled = hasBehind || preset.preferBehindSubject,
+            elements = rebuiltElements,
+          )
+        return@mapIndexed if (expandedComp.hasBehindSubjectElements()) {
+          com.example.captionstudio.engine.LocalCompositionEngine.applySmartBehindSubjectLayout(
+            comp = expandedComp,
+            analysisReport = analysisReport,
+            preserveCustomRegion = false,
+          )
+        } else {
+          expandedComp
+        }
       }
 
       // Branch C: Kinetic -> Kinetic restyle preserving manual edits & layer hierarchy
@@ -590,22 +600,32 @@ object PresetCatalog {
             polarityVariantIndex = 0,
           )
         }
-      comp.copy(
-        region = effectiveRegion,
-        anchorXFraction = if (preserveCoords) comp.anchorXFraction else fallbackRegion.defaultAnchorX,
-        anchorYFraction = if (preserveCoords) comp.anchorYFraction else fallbackRegion.defaultAnchorY,
-        entryAnimation = preset.defaultEntryAnim,
-        exitAnimation = preset.defaultExitAnim,
-        easing = preset.defaultEasing,
-        entryDurationMs = preset.entryDurationMs,
-        exitDurationMs = preset.exitDurationMs,
-        depthLayer =
-          if (preset.preferBehindSubject) com.example.captionstudio.domain.model.DepthLayer.BEHIND_SUBJECT
-          else comp.depthLayer,
-        spatialMode = preset.defaultSpatialMode,
-        backgroundMaskEnabled = if (preset.preferBehindSubject) true else comp.backgroundMaskEnabled,
-        elements = baseElements,
-      )
+      val restyledComp =
+        comp.copy(
+          region = effectiveRegion,
+          anchorXFraction = if (preserveCoords) comp.anchorXFraction else fallbackRegion.defaultAnchorX,
+          anchorYFraction = if (preserveCoords) comp.anchorYFraction else fallbackRegion.defaultAnchorY,
+          entryAnimation = preset.defaultEntryAnim,
+          exitAnimation = preset.defaultExitAnim,
+          easing = preset.defaultEasing,
+          entryDurationMs = preset.entryDurationMs,
+          exitDurationMs = preset.exitDurationMs,
+          depthLayer =
+            if (preset.preferBehindSubject) com.example.captionstudio.domain.model.DepthLayer.BEHIND_SUBJECT
+            else comp.depthLayer,
+          spatialMode = preset.defaultSpatialMode,
+          backgroundMaskEnabled = if (preset.preferBehindSubject) true else comp.backgroundMaskEnabled,
+          elements = baseElements,
+        )
+      if (restyledComp.hasBehindSubjectElements()) {
+        com.example.captionstudio.engine.LocalCompositionEngine.applySmartBehindSubjectLayout(
+          comp = restyledComp,
+          analysisReport = analysisReport,
+          preserveCustomRegion = false,
+        )
+      } else {
+        restyledComp
+      }
     }
   }
 }

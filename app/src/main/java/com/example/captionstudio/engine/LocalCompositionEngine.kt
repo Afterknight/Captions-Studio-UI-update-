@@ -1,5 +1,6 @@
 package com.example.captionstudio.engine
 
+import android.content.Context
 import com.example.captionstudio.domain.model.AnimationEasingType
 import com.example.captionstudio.domain.model.BackgroundPocket
 import com.example.captionstudio.domain.model.BackgroundPocketRegion
@@ -54,9 +55,10 @@ internal data class BehindSubjectPlacementPlan(
 object LocalCompositionEngine {
 
   const val ZOOMED_IN_COVERAGE_THRESHOLD = CompositionValidator.ZOOMED_IN_COVERAGE_THRESHOLD
+  const val CAPTION_ZONE_OCCLUSION_THRESHOLD = CompositionValidator.CAPTION_ZONE_OCCLUSION_THRESHOLD
   const val EXTREME_CLOSEUP_COVERAGE_THRESHOLD = CompositionValidator.EXTREME_CLOSEUP_COVERAGE_THRESHOLD
-  const val TARGET_SILHOUETTE_OVERLAP_MIN = 0.20f
-  const val TARGET_SILHOUETTE_OVERLAP_MAX = 0.42f
+  const val TARGET_SILHOUETTE_OVERLAP_MIN = 0.22f
+  const val TARGET_SILHOUETTE_OVERLAP_MAX = 0.38f
   const val TARGET_SILHOUETTE_OVERLAP_IDEAL = 0.30f
 
   private val stopWords =
@@ -407,13 +409,18 @@ object LocalCompositionEngine {
           )
         }
 
-      // Visibility-based font sizing & exact 20%-42% silhouette edge overlap anchor calculation
+      // Visibility-based font sizing & exact 22%-38% silhouette edge overlap anchor calculation
       val selectedPocket = preliminaryPlan.selectedPocket
       val sizedElements =
         if (useBehindSubject && selectedPocket != null) {
           rawElements.map { el ->
             if (el.depthLayer == DepthLayer.BEHIND_SUBJECT) {
-              val maxSp = if (el.hierarchyLevel == HierarchyLevel.DOMINANT) 68f else 42f
+              val maxSp =
+                if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+                  CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+                } else {
+                  min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+                }
               val dynamicSp =
                 CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
                   context = null,
@@ -430,7 +437,22 @@ object LocalCompositionEngine {
             }
           }
         } else {
-          rawElements
+          rawElements.map { el ->
+            if (useBehindSubject && el.depthLayer == DepthLayer.BEHIND_SUBJECT) {
+              val maxSp =
+                if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+                  CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+                } else {
+                  min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+                }
+              el.copy(
+                fontSizeSp =
+                  el.fontSizeSp.coerceIn(CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP, maxSp)
+              )
+            } else {
+              el
+            }
+          }
         }
 
       val heroMeasureTarget =
@@ -474,7 +496,12 @@ object LocalCompositionEngine {
           finalBehindSubject && finalPocket != null ->
             sizedElements.map { el ->
               if (el.depthLayer == DepthLayer.BEHIND_SUBJECT) {
-                val maxSp = if (el.hierarchyLevel == HierarchyLevel.DOMINANT) 68f else 42f
+                val maxSp =
+                  if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+                    CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+                  } else {
+                    min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+                  }
                 val fittedSp =
                   CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
                     context = null,
@@ -606,14 +633,20 @@ object LocalCompositionEngine {
     val shot = analysisReport.shotAnalyses.getOrNull(findShotIndexForTime(midMs, analysisReport))
     val foregroundCoverage =
       shot?.effectiveForegroundCoverage ?: analysisReport.effectiveForegroundCoverage
+    val captionZoneCoverage =
+      shot?.captionZoneMaskCoverage ?: analysisReport.captionZoneMaskCoverage
     val isExtremeCloseup = foregroundCoverage > EXTREME_CLOSEUP_COVERAGE_THRESHOLD
     val hasSubject =
       !isExtremeCloseup &&
         (preset.preferBehindSubject ||
           foregroundCoverage > 0.08f ||
+          captionZoneCoverage > 0.08f ||
           analysisReport.faceRegions.isNotEmpty())
     val pocket =
-      if (hasSubject && foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD) {
+      if (hasSubject &&
+        (foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD ||
+          captionZoneCoverage > CAPTION_ZONE_OCCLUSION_THRESHOLD)
+      ) {
         selectWidestOpenHeroPocket(shot, analysisReport)
       } else {
         null
@@ -639,18 +672,30 @@ object LocalCompositionEngine {
             karaokeHighlightColorHex = preset.karaokeHighlightColorHex,
             karaokePillColorHex = preset.karaokePillColorHex,
           )
-        if (hasSubject && pocket != null && base.depthLayer == DepthLayer.BEHIND_SUBJECT) {
-          val maxSp = if (base.hierarchyLevel == HierarchyLevel.DOMINANT) 68f else 42f
-          base.copy(
-            fontSizeSp =
-              CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
-                context = null,
-                element = base,
-                pocket = pocket,
-                maxFontSp = maxSp,
-                minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
-              )
-          )
+        if (hasSubject && base.depthLayer == DepthLayer.BEHIND_SUBJECT) {
+          val maxSp =
+            if (base.hierarchyLevel == HierarchyLevel.DOMINANT) {
+              CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+            } else {
+              min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+            }
+          if (pocket != null) {
+            base.copy(
+              fontSizeSp =
+                CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
+                  context = null,
+                  element = base,
+                  pocket = pocket,
+                  maxFontSp = maxSp,
+                  minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
+                )
+            )
+          } else {
+            base.copy(
+              fontSizeSp =
+                base.fontSizeSp.coerceIn(CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP, maxSp)
+            )
+          }
         } else {
           base
         }
@@ -1484,16 +1529,23 @@ object LocalCompositionEngine {
                   else -> DepthLayer.IN_FRONT
                 }
               val sizedSp =
-                if (updatedDepth == DepthLayer.BEHIND_SUBJECT && hookPlan.selectedPocket != null) {
-                  CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
-                    context = null,
-                    element = el.copy(fontSizeSp = baseSp),
-                    pocket = hookPlan.selectedPocket,
-                    anchorXFraction = hookPlan.anchorXFraction,
-                    anchorYFraction = hookPlan.anchorYFraction,
-                    maxFontSp = if (isDom) 68f else 42f,
-                    minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
-                  )
+                if (updatedDepth == DepthLayer.BEHIND_SUBJECT) {
+                  val maxBehindSp =
+                    if (isDom) CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+                    else min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+                  if (hookPlan.selectedPocket != null) {
+                    CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
+                      context = null,
+                      element = el.copy(fontSizeSp = baseSp),
+                      pocket = hookPlan.selectedPocket,
+                      anchorXFraction = hookPlan.anchorXFraction,
+                      anchorYFraction = hookPlan.anchorYFraction,
+                      maxFontSp = maxBehindSp,
+                      minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
+                    )
+                  } else {
+                    baseSp.coerceIn(CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP, maxBehindSp)
+                  }
                 } else {
                   baseSp
                 }
@@ -1620,13 +1672,203 @@ object LocalCompositionEngine {
   }
 
   /**
+   * Re-applies smart zoomed-in behind-subject pocket placement (`TOP_CROWN`, `UPPER_LEFT`, or
+   * `UPPER_RIGHT` with `22%–38%` silhouette overlap) and pocket-driven auto font sizing
+   * (`pocketWidth * 0.90f`, clamped `26sp..54sp`) to an existing composition.
+   *
+   * Used whenever the user toggles Behind-Subject Depth ON or switches presets in Creator Mode.
+   */
+  fun applySmartBehindSubjectLayout(
+    comp: CaptionComposition,
+    analysisReport: VideoAnalysisReport,
+    context: Context? = null,
+    videoWidthPx: Int = 1080,
+    videoHeightPx: Int = 1920,
+    preserveCustomRegion: Boolean = false,
+  ): CaptionComposition {
+    if (!comp.hasBehindSubjectElements()) return comp
+
+    val midMs = (comp.startMs + comp.endMs) / 2L
+    val shot = analysisReport.shotAnalyses.getOrNull(findShotIndexForTime(midMs, analysisReport))
+    val baseRegion =
+      if (comp.region == SafeRegion.CUSTOM) SafeRegion.UPPER_CENTER else comp.region
+    val baseAlignment = comp.elements.firstOrNull()?.alignment ?: TextAlignment.CENTER
+
+    val preliminaryPlan =
+      resolveBehindSubjectPlacement(
+        wantsBehindSubject = true,
+        defaultRegion = baseRegion,
+        defaultAlignment = baseAlignment,
+        shot = shot,
+        analysisReport = analysisReport,
+        textBoxWidthFraction = 0.42f,
+        textBoxHeightFraction = 0.12f,
+      )
+
+    if (preliminaryPlan.switchedToForegroundFallback) {
+      val contrastEls =
+        CompositionValidator.applyExtremeCloseupContrastBacking(
+          comp.elements.map { it.copy(depthLayer = DepthLayer.IN_FRONT) }
+        )
+      val keepCustom = preserveCustomRegion && comp.region == SafeRegion.CUSTOM
+      return comp.copy(
+        region = if (keepCustom) SafeRegion.CUSTOM else preliminaryPlan.region,
+        anchorXFraction = if (keepCustom) comp.anchorXFraction else preliminaryPlan.anchorXFraction,
+        anchorYFraction = if (keepCustom) comp.anchorYFraction else preliminaryPlan.anchorYFraction,
+        depthLayer = DepthLayer.IN_FRONT,
+        backgroundMaskEnabled = false,
+        elements = contrastEls,
+      )
+    }
+
+    val initialPocket = preliminaryPlan.selectedPocket
+    if (initialPocket == null) {
+      // Wide/medium shot: preserve placement while clamping behind-subject font sizes cleanly to 26sp..54sp
+      val clampedEls =
+        comp.elements.map { el ->
+          val isBehind = comp.depthLayer == DepthLayer.BEHIND_SUBJECT || el.depthLayer == DepthLayer.BEHIND_SUBJECT
+          if (isBehind) {
+            val maxSp =
+              if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+                CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+              } else {
+                min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+              }
+            el.copy(
+              fontSizeSp =
+                el.fontSizeSp.coerceIn(CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP, maxSp)
+            )
+          } else {
+            el
+          }
+        }
+      return comp.copy(elements = clampedEls)
+    }
+
+    // Pass 1: Auto-calculate behind-subject font size from the chosen pocket's pixel width & height
+    val prelimSizedEls =
+      comp.elements.map { el ->
+        val isBehind = comp.depthLayer == DepthLayer.BEHIND_SUBJECT || el.depthLayer == DepthLayer.BEHIND_SUBJECT
+        if (isBehind) {
+          val maxSp =
+            if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+              CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+            } else {
+              min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+            }
+          val autoSp =
+            CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
+              context = context,
+              element = el,
+              pocket = initialPocket,
+              videoWidthPx = videoWidthPx,
+              videoHeightPx = videoHeightPx,
+              anchorXFraction = preliminaryPlan.anchorXFraction,
+              anchorYFraction = preliminaryPlan.anchorYFraction,
+              maxFontSp = maxSp,
+              minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
+            )
+          el.copy(fontSizeSp = autoSp)
+        } else {
+          el
+        }
+      }
+
+    // Pass 2: Measure actual rendered text box and refine exact 22%–38% silhouette overlap anchor
+    val heroTarget =
+      prelimSizedEls.firstOrNull { it.depthLayer == DepthLayer.BEHIND_SUBJECT }
+        ?: prelimSizedEls.firstOrNull()
+    val (boxW, boxH) =
+      if (heroTarget != null) {
+        CompositionValidator.estimateElementBoxNormalized(
+          context = context,
+          element = heroTarget,
+          videoWidthPx = videoWidthPx,
+          videoHeightPx = videoHeightPx,
+        )
+      } else {
+        0.40f to 0.11f
+      }
+
+    val finalPlan =
+      resolveBehindSubjectPlacement(
+        wantsBehindSubject = true,
+        defaultRegion = baseRegion,
+        defaultAlignment = baseAlignment,
+        shot = shot,
+        analysisReport = analysisReport,
+        textBoxWidthFraction = boxW,
+        textBoxHeightFraction = boxH,
+      )
+
+    if (finalPlan.switchedToForegroundFallback) {
+      val contrastEls =
+        CompositionValidator.applyExtremeCloseupContrastBacking(
+          prelimSizedEls.map { it.copy(depthLayer = DepthLayer.IN_FRONT) }
+        )
+      val keepCustom = preserveCustomRegion && comp.region == SafeRegion.CUSTOM
+      return comp.copy(
+        region = if (keepCustom) SafeRegion.CUSTOM else finalPlan.region,
+        anchorXFraction = if (keepCustom) comp.anchorXFraction else finalPlan.anchorXFraction,
+        anchorYFraction = if (keepCustom) comp.anchorYFraction else finalPlan.anchorYFraction,
+        depthLayer = DepthLayer.IN_FRONT,
+        backgroundMaskEnabled = false,
+        elements = contrastEls,
+      )
+    }
+
+    val finalPocket = finalPlan.selectedPocket ?: initialPocket
+    val finalEls =
+      prelimSizedEls.map { el ->
+        val isBehind = comp.depthLayer == DepthLayer.BEHIND_SUBJECT || el.depthLayer == DepthLayer.BEHIND_SUBJECT
+        if (isBehind) {
+          val maxSp =
+            if (el.hierarchyLevel == HierarchyLevel.DOMINANT) {
+              CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP
+            } else {
+              min(42f, CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP)
+            }
+          val fittedSp =
+            CompositionValidator.calculateVisibilityDrivenBehindSubjectFontSp(
+              context = context,
+              element = el,
+              pocket = finalPocket,
+              videoWidthPx = videoWidthPx,
+              videoHeightPx = videoHeightPx,
+              anchorXFraction = finalPlan.anchorXFraction,
+              anchorYFraction = finalPlan.anchorYFraction,
+              maxFontSp = maxSp,
+              minFontSp = CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
+            )
+          el.copy(
+            fontSizeSp = fittedSp,
+            alignment = finalPlan.alignment,
+          )
+        } else {
+          el.copy(alignment = finalPlan.alignment)
+        }
+      }
+
+    val keepCustom = preserveCustomRegion && comp.region == SafeRegion.CUSTOM
+    return comp.copy(
+      region = if (keepCustom) SafeRegion.CUSTOM else finalPlan.region,
+      anchorXFraction = if (keepCustom) comp.anchorXFraction else finalPlan.anchorXFraction,
+      anchorYFraction = if (keepCustom) comp.anchorYFraction else finalPlan.anchorYFraction,
+      depthLayer = DepthLayer.BEHIND_SUBJECT,
+      backgroundMaskEnabled = true,
+      elements = finalEls,
+    )
+  }
+
+  /**
    * Resolves zoomed-in close-up behind-subject placement and silhouette edge overlap:
    * - `foregroundCoverage > 0.84f`: switches to foreground rendering (`DepthLayer.IN_FRONT`)
    *   with subtle contrast backing so text never vanishes behind an extreme close-up speaker.
-   * - `foregroundCoverage > 0.58f`: routes behind-subject hero captions into the widest open
-   *   background pocket (`TOP_CROWN`, `UPPER_LEFT`, or `UPPER_RIGHT`) positioned so only
-   *   `20%–42%` of the text bounding box overlaps the speaker's head/shoulder silhouette edge.
-   * - `foregroundCoverage <= 0.58f`: keeps standard frame-aware behind-subject placement.
+   * - `foregroundCoverage > 0.42f` OR `captionZoneMaskCoverage > 0.36f`: routes behind-subject
+   *   captions into the largest open background pocket (`TOP_CROWN`, `UPPER_LEFT`, or
+   *   `UPPER_RIGHT`) positioned so only `22%–38%` of the text bounding box overlaps the speaker's
+   *   head/shoulder silhouette edge while `62%–78%` stays cleanly readable against open background.
+   * - Otherwise: keeps standard frame-aware behind-subject placement.
    */
   internal fun resolveBehindSubjectPlacement(
     wantsBehindSubject: Boolean,
@@ -1652,6 +1894,8 @@ object LocalCompositionEngine {
 
     val foregroundCoverage =
       shot?.effectiveForegroundCoverage ?: analysisReport.effectiveForegroundCoverage
+    val captionZoneCoverage =
+      shot?.captionZoneMaskCoverage ?: analysisReport.captionZoneMaskCoverage
 
     // Extreme close-up (> 84% foreground): virtually zero open background -> switch to foreground
     if (foregroundCoverage > EXTREME_CLOSEUP_COVERAGE_THRESHOLD) {
@@ -1672,8 +1916,11 @@ object LocalCompositionEngine {
       )
     }
 
-    // Zoomed-in close-up (> 58% foreground): route into widest open hero pocket with 20%-42% overlap
-    if (foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD) {
+    // Zoomed-in close-up or occluded center caption zone (> 0.42 foreground OR > 0.36 caption-zone mask):
+    // route into the largest open hero pocket with 22%–38% silhouette overlap (62%–78% open background).
+    if (foregroundCoverage > ZOOMED_IN_COVERAGE_THRESHOLD ||
+      captionZoneCoverage > CAPTION_ZONE_OCCLUSION_THRESHOLD
+    ) {
       val silhouetteBox =
         shot?.silhouetteBoundingBox
           ?: analysisReport.silhouetteBoundingBox
@@ -1681,6 +1928,7 @@ object LocalCompositionEngine {
           ?: analysisReport.faceRegions.firstOrNull()
       val candidatePockets = rankedZoomedInHeroPockets(shot, analysisReport)
 
+      // Pass 1: Prefer the largest open pocket whose silhouette overlap sits squarely inside 22%–38%
       for (pocket in candidatePockets) {
         val (ax, ay, overlap) =
           computePocketSilhouettePlacement(
@@ -1689,47 +1937,44 @@ object LocalCompositionEngine {
             textBoxWidthFraction = textBoxWidthFraction,
             textBoxHeightFraction = textBoxHeightFraction,
           )
-        // Prefer any pocket that achieves clean visibility (overlap <= 48%, ideally 20%-42%)
-        if (overlap <= 0.48f) {
-          val pocketSafeRegion = safeRegionForPocket(pocket.region)
-          val pocketAlignment = alignmentForPocket(pocket.region)
+        if (overlap in TARGET_SILHOUETTE_OVERLAP_MIN..TARGET_SILHOUETTE_OVERLAP_MAX) {
           return BehindSubjectPlacementPlan(
             allowBehindSubject = true,
             switchedToForegroundFallback = false,
-            region = pocketSafeRegion,
+            region = safeRegionForPocket(pocket.region),
             anchorXFraction = ax,
             anchorYFraction = ay,
-            alignment = pocketAlignment,
+            alignment = alignmentForPocket(pocket.region),
             selectedPocket = pocket,
             estimatedOverlapFraction = overlap,
           )
         }
       }
 
-      // If no open hero pocket can keep >52% of letters unobstructed, fall back cleanly to foreground
-      val widestFallback = candidatePockets.firstOrNull()
-      if (widestFallback != null) {
+      // Pass 2: Allow the largest open pocket that still keeps >= 56% unobstructed (overlap <= 44%)
+      for (pocket in candidatePockets) {
         val (ax, ay, overlap) =
           computePocketSilhouettePlacement(
-            pocket = widestFallback,
+            pocket = pocket,
             silhouetteBox = silhouetteBox,
             textBoxWidthFraction = textBoxWidthFraction,
             textBoxHeightFraction = textBoxHeightFraction,
           )
-        if (overlap <= 0.55f) {
+        if (overlap <= 0.44f) {
           return BehindSubjectPlacementPlan(
             allowBehindSubject = true,
             switchedToForegroundFallback = false,
-            region = safeRegionForPocket(widestFallback.region),
+            region = safeRegionForPocket(pocket.region),
             anchorXFraction = ax,
             anchorYFraction = ay,
-            alignment = alignmentForPocket(widestFallback.region),
-            selectedPocket = widestFallback,
+            alignment = alignmentForPocket(pocket.region),
+            selectedPocket = pocket,
             estimatedOverlapFraction = overlap,
           )
         }
       }
 
+      // If no open pocket can keep the text cleanly readable, fall back to foreground with contrast backing
       return BehindSubjectPlacementPlan(
         allowBehindSubject = false,
         switchedToForegroundFallback = true,
@@ -1742,7 +1987,7 @@ object LocalCompositionEngine {
       )
     }
 
-    // Standard medium/wide shot (<= 58%): preserve default behind-subject region and attach matching pocket if available
+    // Standard medium/wide shot: preserve default behind-subject region and attach matching pocket if available
     val pockets =
       shot?.backgroundPockets?.ifEmpty { analysisReport.backgroundPockets }
         ?: analysisReport.backgroundPockets
@@ -1796,7 +2041,10 @@ object LocalCompositionEngine {
             pocket.heightFraction >= 0.08f &&
             pocket.openFraction >= 0.35f
         }
-        .sortedByDescending { it.widthFraction * it.openFraction }
+        .sortedWith(
+          compareByDescending<BackgroundPocket> { it.areaFraction }
+            .thenByDescending { it.widthFraction * it.openFraction }
+        )
 
     if (usableHero.isNotEmpty()) return usableHero
 
@@ -1807,7 +2055,10 @@ object LocalCompositionEngine {
           pocket.heightFraction >= 0.10f &&
           pocket.openFraction >= 0.35f
       }
-      .sortedByDescending { it.widthFraction * it.openFraction }
+      .sortedWith(
+        compareByDescending<BackgroundPocket> { it.areaFraction }
+          .thenByDescending { it.widthFraction * it.openFraction }
+      )
   }
 
   private fun synthesizeFallbackPocketsFromSilhouette(

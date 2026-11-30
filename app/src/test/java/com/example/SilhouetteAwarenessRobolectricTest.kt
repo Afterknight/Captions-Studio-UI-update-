@@ -15,14 +15,19 @@ import com.example.captionstudio.domain.model.ShotVisualAnalysis
 import com.example.captionstudio.domain.model.TextAlignment
 import com.example.captionstudio.domain.model.VideoAnalysisReport
 import com.example.captionstudio.domain.model.WordTiming
+import android.graphics.Bitmap
+import androidx.media3.common.C
 import com.example.captionstudio.engine.CompositionValidator
 import com.example.captionstudio.engine.LocalCompositionEngine
 import com.example.captionstudio.media.SubjectMaskProcessor
 import com.example.captionstudio.media.VideoAnalysisService
+import com.example.captionstudio.media.VideoExportService
 import com.example.captionstudio.presets.PresetCatalog
+import java.util.concurrent.CompletableFuture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -172,7 +177,7 @@ class SilhouetteAwarenessRobolectricTest {
   }
 
   @Test
-  fun `zoomed-in centered speaker routes behind-subject hero into TOP_CROWN with 20 to 42 percent silhouette overlap`() {
+  fun `zoomed-in centered speaker routes behind-subject hero into TOP_CROWN with 22 to 38 percent silhouette overlap`() {
     val silhouette = NormalizedRect(left = 0.08f, top = 0.27f, right = 0.92f, bottom = 0.99f)
     val topCrown =
       BackgroundPocket(
@@ -216,22 +221,22 @@ class SilhouetteAwarenessRobolectricTest {
     assertEquals(SafeRegion.UPPER_CENTER, plan.region)
     assertEquals(BackgroundPocketRegion.TOP_CROWN, plan.selectedPocket?.region)
     assertTrue(
-      "Expected silhouette overlap in 20%..42%, got ${plan.estimatedOverlapFraction}",
-      plan.estimatedOverlapFraction in 0.20f..0.42f,
+      "Expected silhouette overlap in 22%..38%, got ${plan.estimatedOverlapFraction}",
+      plan.estimatedOverlapFraction in 0.22f..0.38f,
     )
 
-    // Verify anchor physically places text straddling silhouette.top by 20%-42%
+    // Verify anchor physically places text straddling silhouette.top by 22%-38%
     val boxTop = plan.anchorYFraction - 0.14f * 0.5f
     val boxBottom = plan.anchorYFraction + 0.14f * 0.5f
     val actualOverlap = ((boxBottom - silhouette.top) / (boxBottom - boxTop)).coerceIn(0f, 1f)
     assertTrue(
-      "Expected geometric top-crown overlap in 0.20..0.42, got $actualOverlap",
-      actualOverlap in 0.20f..0.42f,
+      "Expected geometric top-crown overlap in 0.22..0.38, got $actualOverlap",
+      actualOverlap in 0.22f..0.38f,
     )
   }
 
   @Test
-  fun `zoomed-in off-center speaker routes behind-subject hero into UPPER_LEFT or UPPER_RIGHT with 20 to 42 percent overlap`() {
+  fun `zoomed-in off-center speaker routes behind-subject hero into UPPER_LEFT or UPPER_RIGHT with 22 to 38 percent overlap`() {
     val silhouetteRight = NormalizedRect(left = 0.36f, top = 0.08f, right = 0.96f, bottom = 0.99f)
     val upperLeftPocket =
       BackgroundPocket(
@@ -264,8 +269,8 @@ class SilhouetteAwarenessRobolectricTest {
     assertEquals(TextAlignment.LEFT, leftPlan.alignment)
     assertEquals(BackgroundPocketRegion.UPPER_LEFT, leftPlan.selectedPocket?.region)
     assertTrue(
-      "Expected UPPER_LEFT edge overlap in 0.20..0.42, got ${leftPlan.estimatedOverlapFraction}",
-      leftPlan.estimatedOverlapFraction in 0.20f..0.42f,
+      "Expected UPPER_LEFT edge overlap in 0.22..0.38, got ${leftPlan.estimatedOverlapFraction}",
+      leftPlan.estimatedOverlapFraction in 0.22f..0.38f,
     )
 
     val silhouetteLeft = NormalizedRect(left = 0.04f, top = 0.08f, right = 0.64f, bottom = 0.99f)
@@ -300,8 +305,8 @@ class SilhouetteAwarenessRobolectricTest {
     assertEquals(TextAlignment.RIGHT, rightPlan.alignment)
     assertEquals(BackgroundPocketRegion.UPPER_RIGHT, rightPlan.selectedPocket?.region)
     assertTrue(
-      "Expected UPPER_RIGHT edge overlap in 0.20..0.42, got ${rightPlan.estimatedOverlapFraction}",
-      rightPlan.estimatedOverlapFraction in 0.20f..0.42f,
+      "Expected UPPER_RIGHT edge overlap in 0.22..0.38, got ${rightPlan.estimatedOverlapFraction}",
+      rightPlan.estimatedOverlapFraction in 0.22f..0.38f,
     )
   }
 
@@ -401,7 +406,7 @@ class SilhouetteAwarenessRobolectricTest {
   }
 
   @Test
-  fun `visibility-driven font sizing scales dynamically to pocket width and height with 24sp floor`() {
+  fun `visibility-driven font sizing scales dynamically to pocket width and height within 26sp to 54sp`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val heroEl =
       CompositionElement(
@@ -473,11 +478,15 @@ class SilhouetteAwarenessRobolectricTest {
       wideSp > narrowSp,
     )
     assertTrue(
-      "Expected narrow side pocket font ($narrowSp) to respect 24sp floor",
+      "Expected wide crown pocket font ($wideSp) to stay within 26sp..54sp",
+      wideSp in CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP..CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP,
+    )
+    assertTrue(
+      "Expected narrow side pocket font ($narrowSp) to respect 26sp floor",
       narrowSp >= CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
     )
     assertEquals(
-      "Expected ultra-tight pocket font to clamp at 24sp readable floor",
+      "Expected ultra-tight pocket font to clamp at 26sp readable floor",
       CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP,
       tinySp,
       0.01f,
@@ -515,9 +524,189 @@ class SilhouetteAwarenessRobolectricTest {
 
     val finalFontSp = validated.elements.first().fontSizeSp
     assertTrue(
-      "Expected validator to scale oversized 68sp hero down for narrow side pocket, got $finalFontSp",
-      finalFontSp in CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP..52f,
+      "Expected validator to scale oversized 68sp hero down within 26sp..54sp for narrow side pocket, got $finalFontSp",
+      finalFontSp in CompositionValidator.BEHIND_SUBJECT_MIN_FONT_SP..CompositionValidator.BEHIND_SUBJECT_MAX_FONT_SP,
     )
     assertEquals(DepthLayer.BEHIND_SUBJECT, validated.elements.first().depthLayer)
+  }
+
+  @Test
+  fun `chest-up closeup triggers smart pocket routing via captionZoneMaskCoverage above 0_36 even when whole-frame coverage is under 0_42`() {
+    // Chest-up speaker centered in frame: whole-frame coverage ~0.36 (< 0.42),
+    // but center caption zone (x 0.14..0.86, y 0.34..0.72) is heavily occluded (> 0.55).
+    val probs =
+      buildSyntheticMask { nx, ny ->
+        val inHead = ny in 0.26f..0.48f && nx in 0.32f..0.68f
+        val inChest = ny in 0.48f..0.95f && nx in 0.22f..0.78f
+        inHead || inChest
+      }
+
+    val metrics = SubjectMaskProcessor.computeMetricsFromProbabilityMap(probs, 100, 100)
+    assertTrue(
+      "Expected whole-frame coverage <= 0.42 for chest-up test, got ${metrics.foregroundCoverage}",
+      metrics.foregroundCoverage <= 0.42f,
+    )
+    assertTrue(
+      "Expected captionZoneMaskCoverage > 0.36, got ${metrics.captionZoneMaskCoverage}",
+      metrics.captionZoneMaskCoverage > 0.36f,
+    )
+
+    val report =
+      VideoAnalysisReport(
+        subjectCoverageFraction = metrics.coverageFraction,
+        foregroundCoverage = metrics.foregroundCoverage,
+        captionZoneMaskCoverage = metrics.captionZoneMaskCoverage,
+        silhouetteBoundingBox = metrics.boundingBox,
+        backgroundPockets = metrics.backgroundPockets,
+      )
+    val plan =
+      LocalCompositionEngine.resolveBehindSubjectPlacement(
+        wantsBehindSubject = true,
+        defaultRegion = SafeRegion.CENTER,
+        defaultAlignment = TextAlignment.CENTER,
+        shot = null,
+        analysisReport = report,
+        textBoxWidthFraction = 0.54f,
+        textBoxHeightFraction = 0.12f,
+      )
+
+    assertTrue("Expected behind-subject routing to stay enabled", plan.allowBehindSubject)
+    assertEquals(SafeRegion.UPPER_CENTER, plan.region)
+    assertEquals(BackgroundPocketRegion.TOP_CROWN, plan.selectedPocket?.region)
+    assertTrue(
+      "Expected silhouette overlap in 22%..38%, got ${plan.estimatedOverlapFraction}",
+      plan.estimatedOverlapFraction in 0.22f..0.38f,
+    )
+  }
+
+  @Test
+  fun `applySmartBehindSubjectLayout and preset switching re-apply pocket placement and 26sp to 54sp auto sizing`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val silhouette = NormalizedRect(left = 0.10f, top = 0.28f, right = 0.90f, bottom = 0.99f)
+    val topCrown =
+      BackgroundPocket(
+        region = BackgroundPocketRegion.TOP_CROWN,
+        rect = NormalizedRect(0.06f, 0.05f, 0.94f, 0.28f),
+        openFraction = 0.96f,
+        areaFraction = 0.194f,
+      )
+    val closeupReport =
+      VideoAnalysisReport(
+        subjectCoverageFraction = 0.48f,
+        foregroundCoverage = 0.48f,
+        captionZoneMaskCoverage = 0.62f,
+        silhouetteBoundingBox = silhouette,
+        backgroundPockets = listOf(topCrown),
+      )
+
+    val centeredStaleComp =
+      CaptionComposition(
+        id = "comp_toggle_1",
+        startMs = 0L,
+        endMs = 2000L,
+        originalText = "BIG MOMENT",
+        region = SafeRegion.CENTER,
+        anchorXFraction = 0.50f,
+        anchorYFraction = 0.52f,
+        depthLayer = DepthLayer.BEHIND_SUBJECT,
+        backgroundMaskEnabled = true,
+        elements =
+          listOf(
+            CompositionElement(
+              id = "el_dom",
+              text = "BIG MOMENT",
+              role = FontRole.HEAVY,
+              hierarchyLevel = HierarchyLevel.DOMINANT,
+              fontFamilyId = "bebas_neue",
+              fontSizeSp = 68f,
+              uppercase = true,
+              depthLayer = DepthLayer.BEHIND_SUBJECT,
+            )
+          ),
+      )
+
+    val smartToggled =
+      LocalCompositionEngine.applySmartBehindSubjectLayout(
+        comp = centeredStaleComp,
+        analysisReport = closeupReport,
+        context = context,
+        videoWidthPx = 1080,
+        videoHeightPx = 1920,
+      )
+    assertEquals(SafeRegion.UPPER_CENTER, smartToggled.region)
+    assertTrue(
+      "Expected anchorY moved above speaker crown (< 0.34), got ${smartToggled.anchorYFraction}",
+      smartToggled.anchorYFraction < 0.34f,
+    )
+    assertTrue(
+      "Expected auto font size clamped in 26sp..54sp, got ${smartToggled.elements.first().fontSizeSp}",
+      smartToggled.elements.first().fontSizeSp in 26f..54f,
+    )
+
+    // Verify switching presets in Creator Mode also re-applies smart pocket placement + 26sp..54sp sizing
+    val impactPreset = PresetCatalog.findById("impact")
+    val switched =
+      PresetCatalog.applyPresetToCompositions(
+        preset = impactPreset,
+        compositions = listOf(centeredStaleComp),
+        analysisReport = closeupReport,
+      ).first()
+    assertEquals(SafeRegion.UPPER_CENTER, switched.region)
+    assertTrue(
+      "Expected preset switch to auto-size behind-subject element within 26sp..54sp, got ${switched.elements.first().fontSizeSp}",
+      switched.elements.first().fontSizeSp in 26f..54f,
+    )
+  }
+
+  @Test
+  fun `export helpers clamp C_TIME_UNSET and compute even target dimensions`() {
+    assertEquals(0L, VideoExportService.clampPresentationTimeUs(C.TIME_UNSET))
+    assertEquals(0L, VideoExportService.clampPresentationTimeUs(-5000L))
+    assertEquals(0L, VideoExportService.clampPresentationTimeUs(0L))
+    assertEquals(1_250_000L, VideoExportService.clampPresentationTimeUs(1_250_000L))
+
+    assertEquals(1080 to 1920, VideoExportService.computeTargetDimensions(9f, 16f, 1080))
+    assertEquals(1920 to 1080, VideoExportService.computeTargetDimensions(16f, 9f, 1080))
+    assertEquals(1080 to 1080, VideoExportService.computeTargetDimensions(1f, 1f, 1080))
+  }
+
+  @Test
+  fun `lock-free mask ring cache never recycles evicted bitmaps and falls back within bounded timeout on mid-seek`() {
+    val cache = SubjectMaskProcessor.LockFreeMaskRingCache(maxEntries = 3)
+    val b0 = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+    val b1 = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+    val b2 = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+    val b3 = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+
+    cache.put(10L, b0)
+    cache.put(20L, b1)
+    cache.put(30L, b2)
+    cache.put(40L, b3)
+
+    // b0 was evicted from cache map, but MUST NOT be recycled while GL may still draw it
+    assertEquals(3, cache.size())
+    assertFalse("Evicted mask bitmap must never be recycled", b0.isRecycled)
+    assertSame("Nearest cached mask for bucket 35 should be bucket 30 or 40", b3, cache.getNearest(39L))
+
+    // Simulate a stalled decoder mid-seek across a Trim Silences jump cut
+    val stalledFuture = CompletableFuture<Bitmap?>()
+    val startNs = System.nanoTime()
+    val fallback =
+      SubjectMaskProcessor.awaitBoundedMaskOrFallback(
+        future = stalledFuture,
+        cache = cache,
+        targetBucket = 120L,
+        timeoutMs = 10L,
+      )
+    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+    assertSame("Expected immediate fallback to nearest cached mask (bucket 40)", b3, fallback)
+    assertTrue("Expected bounded wait near <= 12ms (got ${elapsedMs}ms)", elapsedMs < 150L)
+
+    // Clearing cache must also not recycle any bitmaps
+    cache.clearWithoutRecycling()
+    assertFalse(b1.isRecycled)
+    assertFalse(b2.isRecycled)
+    assertFalse(b3.isRecycled)
   }
 }

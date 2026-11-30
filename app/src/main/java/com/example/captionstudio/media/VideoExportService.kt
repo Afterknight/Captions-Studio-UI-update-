@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.Size
@@ -64,6 +65,44 @@ sealed interface ExportUiState {
 }
 
 class VideoExportService(private val context: Context) {
+
+  companion object {
+    /**
+     * Safely clamps Media3 presentation timestamps so [C.TIME_UNSET] or negative timestamps
+     * emitted near GOP trim boundaries never reach [KineticCompositionRenderer] or
+     * [SubjectMaskProcessor].
+     */
+    internal fun clampPresentationTimeUs(presentationTimeUs: Long): Long {
+      return if (presentationTimeUs == C.TIME_UNSET || presentationTimeUs < 0L) 0L else presentationTimeUs
+    }
+
+    internal fun computeTargetDimensions(
+      aspectWidth: Float,
+      aspectHeight: Float,
+      shortEdgePx: Int,
+    ): Pair<Int, Int> {
+      val safeShort = ((shortEdgePx.coerceAtLeast(360) + 1) / 2) * 2
+      val rawW: Int
+      val rawH: Int
+      when {
+        aspectWidth > aspectHeight -> {
+          rawW = ((safeShort * aspectWidth) / aspectHeight.coerceAtLeast(1f)).toInt()
+          rawH = safeShort
+        }
+        aspectWidth < aspectHeight -> {
+          rawW = safeShort
+          rawH = ((safeShort * aspectHeight) / aspectWidth.coerceAtLeast(1f)).toInt()
+        }
+        else -> {
+          rawW = safeShort
+          rawH = safeShort
+        }
+      }
+      val evenW = (rawW / 2) * 2
+      val evenH = (rawH / 2) * 2
+      return evenW.coerceAtLeast(360) to evenH.coerceAtLeast(360)
+    }
+  }
 
   private val _state = MutableStateFlow<ExportUiState>(ExportUiState.Idle)
   val state: StateFlow<ExportUiState> = _state.asStateFlow()
@@ -129,7 +168,10 @@ class VideoExportService(private val context: Context) {
           runCatching { tempOutFile.delete() }
           return@post
         }
-        val validKeepSegments = keepSegments.filter { it.sourceEndMs > it.sourceStartMs + 40L }
+        val validKeepSegments =
+          keepSegments
+            .filter { it.sourceStartMs >= 0L && it.sourceEndMs > it.sourceStartMs + 40L }
+            .sortedBy { it.sourceStartMs }
         val maskProvider =
           if (needsSubjectMask) {
             SubjectMaskProcessor.ExportMaskProvider(context, videoUri, validKeepSegments)
@@ -169,23 +211,27 @@ class VideoExportService(private val context: Context) {
 
               override fun onDraw(canvas: Canvas, presentationTimeUs: Long) {
                 try {
+                  if (canvas.width <= 0 || canvas.height <= 0) return
                   canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                  val positionMs = presentationTimeUs / 1000L
+                  val safeTimeUs = clampPresentationTimeUs(presentationTimeUs)
+                  val timeMs = safeTimeUs / 1000L
+                  val drawW = canvas.width.coerceAtLeast(width.coerceAtLeast(1))
+                  val drawH = canvas.height.coerceAtLeast(height.coerceAtLeast(1))
                   val sourcePosMs =
-                    AudioExtractionService.mapEditedToSourceTimeMs(positionMs, validKeepSegments)
-                  val activeComp = compositions.firstOrNull { positionMs in it.startMs..it.endMs }
+                    AudioExtractionService.mapEditedToSourceTimeMs(timeMs, validKeepSegments)
+                  val activeComp = compositions.firstOrNull { timeMs in it.startMs..it.endMs }
                   val subjectMask =
                     if (activeComp?.hasBehindSubjectElements() == true) {
-                      maskProvider?.getMaskAtTimeUs(presentationTimeUs)
+                      maskProvider?.getMaskAtTimeUs(safeTimeUs)?.takeIf { !it.isRecycled }
                     } else {
                       null
                     }
                   renderer.drawWithSubjectMask(
                     canvas = canvas,
-                    canvasWidth = width,
-                    canvasHeight = height,
+                    canvasWidth = drawW,
+                    canvasHeight = drawH,
                     compositions = compositions,
-                    positionMs = positionMs,
+                    positionMs = timeMs,
                     subjectMaskBitmap = subjectMask,
                     wrapInOffscreenLayer = false,
                     shadowMultiplier = preset.shadowRadiusFactor,
@@ -195,9 +241,9 @@ class VideoExportService(private val context: Context) {
                     sourceTimeMs = sourcePosMs,
                   )
                   if (exportPrefs.showWatermark) {
-                    renderer.drawWatermark(canvas, width, height)
+                    renderer.drawWatermark(canvas, drawW, drawH)
                   }
-                } catch (t: Throwable) {
+                } catch (_: Throwable) {
                   runCatching { canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR) }
                 }
               }
@@ -218,30 +264,36 @@ class VideoExportService(private val context: Context) {
               }
             }
 
-          val videoEffects = mutableListOf<Effect>()
-          val targetAspect =
-            exportPrefs.aspectRatio.ratioWidth / exportPrefs.aspectRatio.ratioHeight
-          videoEffects.add(
-            Presentation.createForAspectRatio(targetAspect, Presentation.LAYOUT_SCALE_TO_FIT)
-          )
+          // Consistent per-item video normalization applied identically across every cut in the
+          // EditedMediaItemSequence (never attach OverlayEffect or FrameRateStrategy to items).
+          val itemVideoEffects = mutableListOf<Effect>()
           if (effectiveResolution != ExportResolution.RES_SOURCE) {
-            val heightTarget =
-              if (exportPrefs.aspectRatio.ratioWidth > exportPrefs.aspectRatio.ratioHeight) {
-                effectiveResolution.shortEdgePx
-              } else if (exportPrefs.aspectRatio.ratioWidth == exportPrefs.aspectRatio.ratioHeight) {
-                effectiveResolution.shortEdgePx
-              } else {
-                (effectiveResolution.shortEdgePx * 16) / 9
-              }
-            videoEffects.add(Presentation.createForHeight(heightTarget))
+            val (targetW, targetH) =
+              computeTargetDimensions(
+                aspectWidth = exportPrefs.aspectRatio.ratioWidth,
+                aspectHeight = exportPrefs.aspectRatio.ratioHeight,
+                shortEdgePx = effectiveResolution.shortEdgePx,
+              )
+            itemVideoEffects.add(
+              Presentation.createForWidthAndHeight(
+                targetW,
+                targetH,
+                Presentation.LAYOUT_SCALE_TO_FIT,
+              )
+            )
+          } else {
+            val targetAspect =
+              exportPrefs.aspectRatio.ratioWidth / exportPrefs.aspectRatio.ratioHeight
+            itemVideoEffects.add(
+              Presentation.createForAspectRatio(targetAspect, Presentation.LAYOUT_SCALE_TO_FIT)
+            )
           }
-          videoEffects.add(
+          itemVideoEffects.add(
             FrameDropEffect.createDefaultFrameDropEffect(exportPrefs.frameRate.fps.toFloat())
           )
-          videoEffects.add(OverlayEffect(listOf(canvasOverlay)))
+          val perItemEffects = Effects(emptyList(), itemVideoEffects)
 
-          val compositionEffects = Effects(emptyList(), videoEffects)
-          val mediaItems =
+          val editedMediaItems =
             if (validKeepSegments.isNotEmpty()) {
               validKeepSegments.map { seg ->
                 val clippedMedia =
@@ -254,15 +306,27 @@ class VideoExportService(private val context: Context) {
                         .build()
                     )
                     .build()
-                EditedMediaItem.Builder(clippedMedia).build()
+                EditedMediaItem.Builder(clippedMedia)
+                  .setEffects(perItemEffects)
+                  .build()
               }
             } else {
-              listOf(EditedMediaItem.Builder(MediaItem.fromUri(videoUri)).build())
+              listOf(
+                EditedMediaItem.Builder(MediaItem.fromUri(videoUri))
+                  .setEffects(perItemEffects)
+                  .build()
+              )
             }
-          val sequence = EditedMediaItemSequence.Builder(mediaItems).build()
-          val media3Composition = Composition.Builder(listOf(sequence))
-            .setEffects(compositionEffects)
-            .build()
+
+          // Attach OverlayEffect ONCE at the top-level Composition so Media3 builds a single
+          // continuous OpenGL overlay pipeline across all Trim Silences cuts without per-cut
+          // texture reallocations or @UNSET frame-processor faults.
+          val overlayEffect = OverlayEffect(listOf(canvasOverlay))
+          val sequence = EditedMediaItemSequence.Builder(editedMediaItems).build()
+          val media3Composition =
+            Composition.Builder(listOf(sequence))
+              .setEffects(Effects(emptyList(), listOf(overlayEffect)))
+              .build()
 
           val encoderSettings =
             VideoEncoderSettings.Builder()
@@ -277,6 +341,7 @@ class VideoExportService(private val context: Context) {
           val transformer =
             Transformer.Builder(context)
               .setEncoderFactory(encoderFactory)
+              .experimentalSetTrimOptimizationEnabled(false)
               .addListener(
                 object : Transformer.Listener {
                   override fun onCompleted(composition: Composition, result: ExportResult) {

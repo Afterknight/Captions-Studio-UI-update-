@@ -4,7 +4,7 @@ import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.tasks.Copy
 
 /**
- * Dedicated GitHub Actions release APK Gradle init script for Caption Studio v-beta-1.1.
+ * Dedicated GitHub Actions release APK Gradle init script for Caption Studio v-beta-1.2.
  *
  * Keeps app/build.gradle.kts signingConfigs untouched for AI Studio compatibility while ensuring
  * CI release builds are always validly signed and installable on real Android devices:
@@ -81,7 +81,7 @@ gradle.beforeProject {
         }
       }
 
-      val releaseApkName = "CaptionStudio-v-beta-1.1.apk"
+      val releaseApkName = "CaptionStudio-v-beta-1.2.apk"
       val releaseOutputDir = layout.buildDirectory.dir("outputs/apk/release")
 
       val stageGitHubReleaseApk =

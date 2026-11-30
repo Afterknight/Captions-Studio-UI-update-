@@ -17,8 +17,16 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.exp
@@ -49,6 +57,8 @@ object SubjectMaskProcessor {
   private const val SCENE_CUT_SAD_THRESHOLD = 42.0f
   private const val HIGH_MOTION_SAD_THRESHOLD = 15.5f
   private const val STILL_FRAME_SAD_THRESHOLD = 4.2f
+  internal const val MAX_EXPORT_MASK_WAIT_MS = 10L
+  private const val EXPORT_MASK_RING_CACHE_SIZE = 48
 
   data class SubjectMaskMetrics(
     val coverageFraction: Float,
@@ -57,6 +67,7 @@ object SubjectMaskProcessor {
     val boundingBox: com.example.captionstudio.domain.model.NormalizedRect?,
     val headVetoRect: com.example.captionstudio.domain.model.NormalizedRect?,
     val foregroundCoverage: Float = coverageFraction.coerceIn(0f, 1f),
+    val captionZoneMaskCoverage: Float = 0f,
     val backgroundPockets: List<com.example.captionstudio.domain.model.BackgroundPocket> = emptyList(),
   )
 
@@ -312,6 +323,8 @@ object SubjectMaskProcessor {
       return SubjectMaskMetrics(0f, 0.5f, 0.55f, null, null)
     }
     var fgCount = 0
+    var captionZoneFgCount = 0
+    var captionZoneTotalCount = 0
     var sumX = 0f
     var sumY = 0f
     var minX = width
@@ -319,10 +332,22 @@ object SubjectMaskProcessor {
     var minY = height
     var maxY = -1
 
+    // Center caption region (x in 0.14..0.86, y in 0.34..0.72) catches chest-up & shoulders-up close-ups
+    val capX0 = (0.14f * width).toInt().coerceIn(0, width - 1)
+    val capX1 = (0.86f * width).toInt().coerceIn(capX0 + 1, width)
+    val capY0 = (0.34f * height).toInt().coerceIn(0, height - 1)
+    val capY1 = (0.72f * height).toInt().coerceIn(capY0 + 1, height)
+
     for (y in 0 until height) {
       val row = y * width
+      val inCapY = y in capY0 until capY1
       for (x in 0 until width) {
-        if (probs[row + x] >= 0.55f) {
+        val isFg = probs[row + x] >= 0.55f
+        if (inCapY && x in capX0 until capX1) {
+          captionZoneTotalCount++
+          if (isFg) captionZoneFgCount++
+        }
+        if (isFg) {
           fgCount++
           sumX += x
           sumY += y
@@ -336,6 +361,12 @@ object SubjectMaskProcessor {
 
     val total = (width * height).coerceAtLeast(1)
     val coverage = (fgCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val captionZoneCoverage =
+      if (captionZoneTotalCount > 0) {
+        (captionZoneFgCount.toFloat() / captionZoneTotalCount.toFloat()).coerceIn(0f, 1f)
+      } else {
+        0f
+      }
     if (fgCount < (total * 0.015f).toInt() || maxX < minX || maxY < minY) {
       return SubjectMaskMetrics(
         coverageFraction = coverage,
@@ -344,6 +375,7 @@ object SubjectMaskProcessor {
         boundingBox = null,
         headVetoRect = null,
         foregroundCoverage = coverage,
+        captionZoneMaskCoverage = captionZoneCoverage,
         backgroundPockets = emptyList(),
       )
     }
@@ -398,6 +430,7 @@ object SubjectMaskProcessor {
       boundingBox = bbox,
       headVetoRect = headRect,
       foregroundCoverage = coverage,
+      captionZoneMaskCoverage = captionZoneCoverage,
       backgroundPockets = pockets,
     )
   }
@@ -873,8 +906,9 @@ object SubjectMaskProcessor {
    * Pure decision helper for sequential monotonic export decoding:
    * - Reuses the already-decoded frame when target is within half a frame (<= 16ms) of current PTS.
    * - Steps strictly forward without seeking during normal chronological Media3 export.
-   * - Only issues a sync seek if target jumps backwards (> 250ms) or skips ahead by > 2.2s
-   *   (e.g., long gaps with no behind-subject captions).
+   * - Issues a sync seek if target jumps backwards (> 250ms) or skips ahead by > 600ms
+   *   (e.g., Trim Silences jump cuts or gaps with no behind-subject captions) so 60fps export
+   *   never decodes dozens of discarded intermediate frames synchronously.
    */
   internal fun computeMonotonicDecodeAction(
     currentFramePtsUs: Long,
@@ -883,10 +917,87 @@ object SubjectMaskProcessor {
     if (currentFramePtsUs >= 0L && targetTimeUs <= currentFramePtsUs + 16_000L && targetTimeUs >= currentFramePtsUs - 250_000L) {
       return MonotonicDecodeAction.REUSE_CURRENT
     }
-    if (currentFramePtsUs >= 0L && (targetTimeUs < currentFramePtsUs - 250_000L || targetTimeUs - currentFramePtsUs > 2_200_000L)) {
+    if (currentFramePtsUs >= 0L && (targetTimeUs < currentFramePtsUs - 250_000L || targetTimeUs - currentFramePtsUs > 600_000L)) {
       return MonotonicDecodeAction.SEEK_AND_STEP
     }
     return MonotonicDecodeAction.STEP_FORWARD
+  }
+
+  /**
+   * Lock-free, non-recycling bounded mask ring cache shared between the background decode worker
+   * and Media3's OpenGL [androidx.media3.effect.CanvasOverlay] thread.
+   *
+   * Evicted [Bitmap] references are simply unlinked so ART GC reclaims them safely once
+   * `CanvasOverlay.onDraw` finishes compositing—never calling `bitmap.recycle()` while in flight.
+   */
+  internal class LockFreeMaskRingCache(
+    private val maxEntries: Int = EXPORT_MASK_RING_CACHE_SIZE,
+  ) {
+    private val entries = ConcurrentHashMap<Long, Bitmap>()
+    private val insertionOrder = ConcurrentLinkedQueue<Long>()
+    private val latestEntry = AtomicReference<Pair<Long, Bitmap>?>(null)
+
+    fun getExact(bucket: Long): Bitmap? = entries[bucket]?.takeIf { !it.isRecycled }
+
+    fun put(bucket: Long, bitmap: Bitmap) {
+      if (bitmap.isRecycled) return
+      val previous = entries.put(bucket, bitmap)
+      latestEntry.set(bucket to bitmap)
+      if (previous == null) {
+        insertionOrder.offer(bucket)
+      }
+      while (entries.size > maxEntries) {
+        val oldestKey = insertionOrder.poll() ?: break
+        if (oldestKey != bucket) {
+          // Unlink only — NEVER call bitmap.recycle() while CanvasOverlay.onDraw may be compositing it.
+          entries.remove(oldestKey)
+        }
+      }
+    }
+
+    fun getNearest(targetBucket: Long): Bitmap? {
+      getExact(targetBucket)?.let { return it }
+      var bestBitmap: Bitmap? = null
+      var bestDelta = Long.MAX_VALUE
+      for ((bucket, bmp) in entries) {
+        if (bmp.isRecycled) continue
+        val delta = abs(bucket - targetBucket)
+        if (delta < bestDelta) {
+          bestDelta = delta
+          bestBitmap = bmp
+        }
+      }
+      if (bestBitmap != null) return bestBitmap
+      return latestEntry.get()?.second?.takeIf { !it.isRecycled }
+    }
+
+    fun size(): Int = entries.size
+
+    fun clearWithoutRecycling() {
+      entries.clear()
+      insertionOrder.clear()
+      latestEntry.set(null)
+    }
+  }
+
+  /**
+   * Awaits a mask [CompletableFuture] with a strictly bounded timeout (clamped to `<= 12ms`)
+   * so Media3's OpenGL thread never stalls waiting on [MediaCodec] across a Trim Silences cut.
+   */
+  internal fun awaitBoundedMaskOrFallback(
+    future: CompletableFuture<Bitmap?>,
+    cache: LockFreeMaskRingCache,
+    targetBucket: Long,
+    timeoutMs: Long = MAX_EXPORT_MASK_WAIT_MS,
+  ): Bitmap? {
+    val boundedMs = timeoutMs.coerceIn(1L, 12L)
+    val resolved =
+      try {
+        future.get(boundedMs, TimeUnit.MILLISECONDS)?.takeIf { !it.isRecycled }
+      } catch (_: Throwable) {
+        null
+      }
+    return resolved ?: cache.getNearest(targetBucket)
   }
 
   /**
@@ -985,9 +1096,10 @@ object SubjectMaskProcessor {
 
     /**
      * Advances forward chronologically to the first decoded frame at or near [targetTimeUs]
-     * and returns the reusable pre-allocated downscaled [Bitmap] (caller must NOT recycle it).
+     * within a bounded wall-clock budget and returns the reusable pre-allocated downscaled [Bitmap]
+     * (owned exclusively by the single-thread decode worker; caller must NOT recycle it).
      */
-    fun decodeFrameAtTimeUs(targetTimeUs: Long): Bitmap? {
+    fun decodeFrameAtTimeUs(targetTimeUs: Long, maxWallClockMs: Long = 80L): Bitmap? {
       if (!isInitialized) return null
       val ext = extractor ?: return null
       val dec = codec ?: return null
@@ -1017,11 +1129,12 @@ object SubjectMaskProcessor {
       }
 
       var safetyIterations = 0
-      val maxIterations = 600
+      val maxIterations = 240
+      val deadlineNs = System.nanoTime() + maxWallClockMs.coerceAtLeast(10L) * 1_000_000L
       try {
-        while (!sawOutputEos && safetyIterations++ < maxIterations) {
+        while (!sawOutputEos && safetyIterations++ < maxIterations && System.nanoTime() < deadlineNs) {
           if (!sawInputEos) {
-            val inIdx = dec.dequeueInputBuffer(5_000L)
+            val inIdx = dec.dequeueInputBuffer(2_000L)
             if (inIdx >= 0) {
               val inBuf = dec.getInputBuffer(inIdx)
               if (inBuf != null) {
@@ -1038,7 +1151,7 @@ object SubjectMaskProcessor {
             }
           }
 
-          val outIdx = dec.dequeueOutputBuffer(bufferInfo, 5_000L)
+          val outIdx = dec.dequeueOutputBuffer(bufferInfo, 2_000L)
           when {
             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
             outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
@@ -1209,141 +1322,257 @@ object SubjectMaskProcessor {
   }
 
   /**
-   * Scene-cut aware, motion-adaptive high-precision mask provider for Media3 Transformer export.
+   * Lock-free, non-recycling, scene-cut aware mask provider for Media3 Transformer export.
    *
-   * - Uses a sequential monotonic MediaExtractor + MediaCodec video decoder matching Media3
-   *   Transformer's chronological export clock (zero random keyframe seeks per frame).
-   * - Detects hard scene cuts via 16x16 frame fingerprint and flushes temporal history immediately.
-   * - Skips redundant ML Kit inference on near-static frames (SAD < 4.2) for fast exports.
-   * - Ramps to full 30fps (33ms cadence) with zero temporal lag during fast hand/head motion.
-   * - Reuses internal RGB/output scratch buffers to eliminate GC pauses during long exports.
+   * - Runs all [MediaCodec] decoding and ML Kit segmentation exclusively on a dedicated single-thread
+   *   daemon worker so Media3's OpenGL thread NEVER blocks on [MediaCodec] across Trim Silences cuts.
+   * - Serves masks from [LockFreeMaskRingCache] with a bounded `<= 10ms` wait on cache misses,
+   *   immediately returning the nearest cached non-recycled mask if the decoder is mid-seek.
+   * - Never calls `bitmap.recycle()` on any mask [Bitmap] while `CanvasOverlay.onDraw` may be
+   *   compositing it (GC safely collects unlinked masks).
    */
   class ExportMaskProvider(
     context: Context,
     videoUri: Uri,
     private val keepSegments: List<com.example.captionstudio.domain.model.KeepSegment> = emptyList(),
   ) : AutoCloseable {
-    private val decodeLock = Any()
     private val sequentialDecoder = SequentialVideoFrameDecoder(context, videoUri, MASK_MAX_DIM_EXPORT_HQ)
     private var fallbackRetriever: MediaMetadataRetriever? = null
-    @Volatile private var isOpen = false
-    private val exportCache = LruCache<Long, Bitmap>(20)
+    private val isOpen = AtomicBoolean(false)
+    private val maskRingCache = LockFreeMaskRingCache(EXPORT_MASK_RING_CACHE_SIZE)
 
+    private val decodeExecutor: ExecutorService =
+      Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "CaptionStudio-ExportMaskWorker").apply {
+          isDaemon = true
+          priority = Thread.NORM_PRIORITY
+        }
+      }
+
+    private val workerBusy = AtomicBoolean(false)
+    private val pendingSourceUs = AtomicLong(-1L)
+    private val inFlightBucket = AtomicLong(-1L)
+    private val inFlightFuture = AtomicReference<CompletableFuture<Bitmap?>?>(null)
+
+    // Worker-thread-only temporal matting state (never accessed from the OpenGL thread)
     private var lastFingerprint: IntArray? = null
     private var lastProbs: FloatArray? = null
     private var lastW: Int = 0
     private var lastH: Int = 0
-    private var lastMaskBitmap: Bitmap? = null
+    private var lastWorkerMaskBitmap: Bitmap? = null
     private var lastSampledUs: Long = -1L
-
     private var scratchRgb: IntArray? = null
     private var scratchOut: IntArray? = null
 
     init {
       if (sequentialDecoder.isReady) {
-        isOpen = true
+        isOpen.set(true)
       } else {
         // Fallback safety net only if a container cannot be opened by MediaCodec
         try {
           fallbackRetriever = MediaMetadataRetriever().apply { setDataSource(context, videoUri) }
-          isOpen = true
+          isOpen.set(true)
         } catch (_: Exception) {
           fallbackRetriever = null
-          isOpen = false
+          isOpen.set(false)
+        }
+      }
+      if (isOpen.get()) {
+        val initialSourceUs = (keepSegments.firstOrNull()?.sourceStartMs?.coerceAtLeast(0L) ?: 0L) * 1000L
+        scheduleWorkerDecode(initialSourceUs, initialSourceUs / 33_333L)
+      }
+    }
+
+    /**
+     * Strictly lock-free on the OpenGL thread: returns an exact cached mask immediately, or
+     * waits at most `10ms` (`<= 12ms`) for the background worker before falling back immediately
+     * to the nearest cached non-recycled mask so `VideoFrameProcessor` never stalls at 1080p 60fps.
+     */
+    fun getMaskAtTimeUs(presentationTimeUs: Long): Bitmap? {
+      if (!isOpen.get()) return null
+      val clampedEditedUs = if (presentationTimeUs < 0L) 0L else presentationTimeUs
+      val sourceUs =
+        AudioExtractionService.mapEditedToSourceTimeUs(
+          editedTimeUs = clampedEditedUs,
+          keepSegments = keepSegments,
+        )
+      val bucket = sourceUs / 33_333L // 30fps bucket resolution on source timeline
+
+      // Fast lock-free exact cache hit
+      maskRingCache.getExact(bucket)?.let { return it }
+
+      // Coalesce decode request onto the dedicated worker without blocking on MediaCodec
+      val future = scheduleWorkerDecode(sourceUs, bucket)
+      if (future == null) {
+        return maskRingCache.getNearest(bucket)
+      }
+      return awaitBoundedMaskOrFallback(
+        future = future,
+        cache = maskRingCache,
+        targetBucket = bucket,
+        timeoutMs = MAX_EXPORT_MASK_WAIT_MS,
+      )
+    }
+
+    private fun scheduleWorkerDecode(sourceUs: Long, bucket: Long): CompletableFuture<Bitmap?>? {
+      if (!isOpen.get()) return null
+      pendingSourceUs.set(sourceUs)
+
+      // If the worker is already decoding this exact bucket, share its future
+      if (inFlightBucket.get() == bucket) {
+        inFlightFuture.get()?.let { return it }
+      }
+
+      // If the worker is mid-seek on a prior jump-cut frame, do NOT queue a backlog;
+      // the worker will immediately pick up `pendingSourceUs` on completion, and the GL thread
+      // gets the nearest cached mask right away with zero stall.
+      if (!workerBusy.compareAndSet(false, true)) {
+        return null
+      }
+
+      val future = CompletableFuture<Bitmap?>()
+      inFlightBucket.set(bucket)
+      inFlightFuture.set(future)
+
+      try {
+        decodeExecutor.execute {
+          try {
+            var currentSourceUs = sourceUs
+            var currentBucket = bucket
+            var firstPass = true
+            while (isOpen.get()) {
+              val decoded = decodeAndRefineOnWorker(currentSourceUs, currentBucket)
+              if (firstPass) {
+                future.complete(decoded)
+                firstPass = false
+              }
+              val latestUs = pendingSourceUs.getAndSet(-1L)
+              if (latestUs < 0L) break
+              val latestBucket = latestUs / 33_333L
+              if (latestBucket == currentBucket || maskRingCache.getExact(latestBucket) != null) {
+                break
+              }
+              currentSourceUs = latestUs
+              currentBucket = latestBucket
+              inFlightBucket.set(currentBucket)
+            }
+          } catch (_: Throwable) {
+            if (!future.isDone) future.complete(null)
+          } finally {
+            if (!future.isDone) future.complete(null)
+            inFlightBucket.set(-1L)
+            inFlightFuture.set(null)
+            workerBusy.set(false)
+            // If a newer timestamp arrived right as we exited, kick off one follow-up pass
+            val trailingUs = pendingSourceUs.getAndSet(-1L)
+            if (trailingUs >= 0L && isOpen.get()) {
+              val trailingBucket = trailingUs / 33_333L
+              if (maskRingCache.getExact(trailingBucket) == null) {
+                scheduleWorkerDecode(trailingUs, trailingBucket)
+              }
+            }
+          }
+        }
+      } catch (_: Throwable) {
+        future.complete(null)
+        inFlightBucket.set(-1L)
+        inFlightFuture.set(null)
+        workerBusy.set(false)
+        return null
+      }
+      return future
+    }
+
+    private fun decodeAndRefineOnWorker(sourceUs: Long, bucket: Long): Bitmap? {
+      if (!isOpen.get()) return null
+      maskRingCache.getExact(bucket)?.let { return it }
+
+      val (frameBmp, shouldRecycleFrame) = decodeScaledFrame(sourceUs)
+      if (frameBmp == null || frameBmp.isRecycled) {
+        return maskRingCache.getNearest(bucket)
+      }
+
+      try {
+        val fingerprint = computeFrameFingerprint16x16(frameBmp)
+        val deltaUs = if (lastSampledUs >= 0L) abs(sourceUs - lastSampledUs) else Long.MAX_VALUE
+        val motionSad =
+          if (lastFingerprint != null && deltaUs <= 200_000L) {
+            frameDifferenceSad(lastFingerprint!!, fingerprint)
+          } else {
+            255f
+          }
+        val isSceneCut = motionSad >= SCENE_CUT_SAD_THRESHOLD
+
+        // Static frame fast-path: skip ML Kit completely when frame hasn't meaningfully moved (<100ms window)
+        val prevMask = lastWorkerMaskBitmap
+        if (!isSceneCut &&
+          motionSad < STILL_FRAME_SAD_THRESHOLD &&
+          deltaUs <= 100_000L &&
+          prevMask != null &&
+          !prevMask.isRecycled
+        ) {
+          maskRingCache.put(bucket, prevMask)
+          return prevMask
+        }
+
+        if (isSceneCut) {
+          lastProbs = null
+          lastWorkerMaskBitmap = null
+        }
+
+        val raw = runSegmenterRawBlocking(streamSegmenter, frameBmp)
+        if (raw == null) {
+          return if (isSceneCut) null else maskRingCache.getNearest(bucket)
+        }
+
+        val neededPixels = frameBmp.width * frameBmp.height
+        if (scratchRgb == null || scratchRgb!!.size < neededPixels) {
+          scratchRgb = IntArray(neededPixels)
+          scratchOut = IntArray(neededPixels)
+        }
+
+        val temporalWeight =
+          when {
+            isSceneCut || motionSad >= HIGH_MOTION_SAD_THRESHOLD -> 1.0f // Instant response on cuts & fast motion
+            else -> 0.80f // Subtle temporal lock prevents hair flicker on 30fps export
+          }
+
+        val refined =
+          refineAndBuildAlphaMask(
+            rawProbs = raw.probs,
+            maskW = raw.width,
+            maskH = raw.height,
+            rgbGuideBitmap = frameBmp,
+            prevProbs = if (!isSceneCut && lastW == frameBmp.width && lastH == frameBmp.height) lastProbs else null,
+            temporalWeight = temporalWeight,
+            scratchRgb = scratchRgb,
+            scratchOut = scratchOut,
+          )
+
+        lastFingerprint = fingerprint
+        lastSampledUs = sourceUs
+
+        if (refined != null) {
+          lastProbs = refined.probs
+          lastW = refined.bitmap.width
+          lastH = refined.bitmap.height
+          lastWorkerMaskBitmap = refined.bitmap
+          maskRingCache.put(bucket, refined.bitmap)
+          return refined.bitmap
+        }
+        return null
+      } finally {
+        if (shouldRecycleFrame && !frameBmp.isRecycled) {
+          runCatching { frameBmp.recycle() }
         }
       }
     }
 
-    fun getMaskAtTimeUs(presentationTimeUs: Long): Bitmap? =
-      synchronized(decodeLock) {
-        if (!isOpen) return null
-        val sourceUs =
-          AudioExtractionService.mapEditedToSourceTimeUs(
-            editedTimeUs = presentationTimeUs.coerceAtLeast(0L),
-            keepSegments = keepSegments,
-          )
-        val bucket = sourceUs / 33_333L // Full 30fps bucket resolution on source timeline
-        exportCache.get(bucket)?.let { return it }
-
-        val (frameBmp, shouldRecycleFrame) = decodeScaledFrame(sourceUs)
-        if (frameBmp == null) return lastMaskBitmap
-
-        try {
-          val fingerprint = computeFrameFingerprint16x16(frameBmp)
-
-          val deltaUs = if (lastSampledUs >= 0L) abs(sourceUs - lastSampledUs) else Long.MAX_VALUE
-          val motionSad =
-            if (lastFingerprint != null && deltaUs <= 200_000L) {
-              frameDifferenceSad(lastFingerprint!!, fingerprint)
-            } else {
-              255f
-            }
-          val isSceneCut = motionSad >= SCENE_CUT_SAD_THRESHOLD
-
-          // Static frame fast-path: skip ML Kit completely when frame hasn't meaningfully moved (<100ms window)
-          if (!isSceneCut && motionSad < STILL_FRAME_SAD_THRESHOLD && deltaUs <= 100_000L && lastMaskBitmap != null && !lastMaskBitmap!!.isRecycled) {
-            exportCache.put(bucket, lastMaskBitmap!!)
-            return lastMaskBitmap
-          }
-
-          if (isSceneCut) {
-            lastProbs = null
-            lastMaskBitmap = null
-          }
-
-          val raw = runSegmenterRawBlocking(streamSegmenter, frameBmp)
-          if (raw == null) {
-            return if (isSceneCut) null else lastMaskBitmap
-          }
-
-          val neededPixels = frameBmp.width * frameBmp.height
-          if (scratchRgb == null || scratchRgb!!.size < neededPixels) {
-            scratchRgb = IntArray(neededPixels)
-            scratchOut = IntArray(neededPixels)
-          }
-
-          val temporalWeight =
-            when {
-              isSceneCut || motionSad >= HIGH_MOTION_SAD_THRESHOLD -> 1.0f // Instant response on cuts & fast motion
-              else -> 0.80f // Subtle temporal lock prevents hair flicker on 30fps export
-            }
-
-          val refined =
-            refineAndBuildAlphaMask(
-              rawProbs = raw.probs,
-              maskW = raw.width,
-              maskH = raw.height,
-              rgbGuideBitmap = frameBmp,
-              prevProbs = if (!isSceneCut && lastW == frameBmp.width && lastH == frameBmp.height) lastProbs else null,
-              temporalWeight = temporalWeight,
-              scratchRgb = scratchRgb,
-              scratchOut = scratchOut,
-            )
-
-          lastFingerprint = fingerprint
-          lastSampledUs = sourceUs
-
-          if (refined != null) {
-            lastProbs = refined.probs
-            lastW = refined.bitmap.width
-            lastH = refined.bitmap.height
-            lastMaskBitmap = refined.bitmap
-            exportCache.put(bucket, refined.bitmap)
-            return refined.bitmap
-          }
-          return null
-        } finally {
-          if (shouldRecycleFrame && !frameBmp.isRecycled) {
-            frameBmp.recycle()
-          }
-        }
-      }
-
     private fun decodeScaledFrame(timeUs: Long): Pair<Bitmap?, Boolean> {
       if (sequentialDecoder.isReady) {
-        val decoded = sequentialDecoder.decodeFrameAtTimeUs(timeUs)
+        val decoded = sequentialDecoder.decodeFrameAtTimeUs(timeUs, maxWallClockMs = 60L)
         if (decoded != null) {
-          // Owned & reused by sequentialDecoder; caller must NOT recycle
+          // Owned & reused exclusively by sequentialDecoder on the worker thread; caller must NOT recycle
           return decoded to false
         }
       }
@@ -1375,24 +1604,32 @@ object SubjectMaskProcessor {
     }
 
     fun release() {
-      isOpen = false
-      synchronized(decodeLock) {
-        try {
-          exportCache.evictAll()
-          lastProbs = null
-          lastFingerprint = null
-          lastMaskBitmap = null
-          scratchRgb = null
-          scratchOut = null
-        } finally {
+      if (!isOpen.compareAndSet(true, false)) {
+        return
+      }
+      pendingSourceUs.set(-1L)
+      inFlightFuture.getAndSet(null)?.complete(null)
+      // Unlink cached mask references WITHOUT recycling bitmaps that GL may still be drawing
+      maskRingCache.clearWithoutRecycling()
+      runCatching {
+        decodeExecutor.execute {
           try {
-            sequentialDecoder.release()
+            lastProbs = null
+            lastFingerprint = null
+            lastWorkerMaskBitmap = null
+            scratchRgb = null
+            scratchOut = null
           } finally {
-            runCatching { fallbackRetriever?.release() }
-            fallbackRetriever = null
+            try {
+              sequentialDecoder.release()
+            } finally {
+              runCatching { fallbackRetriever?.release() }
+              fallbackRetriever = null
+            }
           }
         }
       }
+      runCatching { decodeExecutor.shutdown() }
     }
   }
 }
